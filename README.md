@@ -1,6 +1,17 @@
 # buzz-seat-telemetry
 
-`buzz-seat-telemetry` tails local agent harness transcripts (Claude Code, Codex, and Goose) hosted by Buzz Desktop and publishes live activity as NIP-44 encrypted kind-24200 observer frames signed per seat. Your other Buzz clients (Agent Activity and [Agent Fleet](https://github.com/Pagoda-Technology-Group/buzz-agent-stats)) receive turns, tool calls, failures, heartbeats, and optional short summaries in real time.
+`buzz-seat-telemetry` tails local agent harness transcripts (Claude Code, Codex, and Goose) hosted by Buzz Desktop and publishes live activity as NIP-44 encrypted kind-24200 observer frames signed per seat. Your other Buzz clients (Agent Activity and [Agent Fleet](https://github.com/Pagoda-Technology-Group/buzz-agent-fleet)) receive turns, tool calls, failures, heartbeats, and optional short summaries in real time.
+
+## How this repository relates to `buzz-agent-fleet`
+
+The telemetry daemon and the Buzz UI plugin live in separate repositories to preserve clean trust boundaries, independent builds, and single-license boundaries:
+
+| Repository | Role | Where it runs | License | Required? |
+| --- | --- | --- | --- | --- |
+| [`Pagoda-Technology-Group/buzz-seat-telemetry`](https://github.com/Pagoda-Technology-Group/buzz-seat-telemetry) (this repo) | Rust daemon that tails local harness transcripts and publishes enriched kind-24200 frames | Only the host running your local Buzz agent seats | MIT | Optional (enriches Agent Fleet) |
+| [`Pagoda-Technology-Group/buzz-agent-fleet`](https://github.com/Pagoda-Technology-Group/buzz-agent-fleet) | Zero-permission Buzz Desktop UI plugin (`megatech.agent-stats`) that renders the fleet dashboard and agent breakouts | Every Buzz Desktop client you view from (macOS, Linux, Windows) | Apache-2.0 | Yes (for the Agent Fleet UI) |
+
+`buzz-agent-fleet` works standalone with Buzz's built-in observer telemetry. Running `buzz-seat-telemetry` on your seat host adds host labels, turn medium (`DM`, `#channel`, `Job`, `Solo chat`), 10-minute idle heartbeats, optional 7-word turn summaries, model IDs, token counts, retry/rate-limit metrics, and persisted failure diagnostics.
 
 ## Architecture
 
@@ -13,13 +24,17 @@
 ## Prerequisites
 
 - Rust 1.98+ (pinned via `rust-toolchain.toml`)
-- Buzz Desktop with one or more local seats configured
+- Buzz Desktop with one or more local seats configured on this host
 - On Linux: an unlocked Secret Service keyring or `BUZZ_TELEMETRY_KEY_CMD`
 - On macOS/Windows: a credential helper configured via `BUZZ_TELEMETRY_KEY_CMD`
 
-## Build and test
+## Setup guide
+
+### Step 1: Build and verify on the seat host
 
 ```sh
+git clone https://github.com/Pagoda-Technology-Group/buzz-seat-telemetry.git
+cd buzz-seat-telemetry
 cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
 cargo test --all-targets
@@ -28,9 +43,7 @@ cargo build --release
 
 The test suite includes unit tests and end-to-end tests (`tests/e2e.rs`) running against an in-process loopback NIP-42/NIP-OA WebSocket relay, a real SQLite Goose fixture, an HTTP mock summarizer (including redirect-attack verification), an external credential helper script, and the compiled binary.
 
-## Run
-
-Verify parsing without publishing:
+Verify transcript parsing without publishing:
 
 ```sh
 target/release/buzz-seat-telemetry dry-run 60
@@ -42,6 +55,8 @@ Test relay authentication for a single seat:
 target/release/buzz-seat-telemetry probe-connect <SEAT_NAME> 30
 ```
 
+### Step 2: Install and start the background service
+
 Install as a hardened systemd user service on Linux:
 
 ```sh
@@ -51,11 +66,25 @@ systemctl --user daemon-reload
 systemctl --user enable --now buzz-seat-telemetry
 ```
 
+Confirm frames are accepted by your relay:
+
+```sh
+journalctl --user -u buzz-seat-telemetry -f
+```
+
 Disable and remove:
 
 ```sh
 systemctl --user disable --now buzz-seat-telemetry
 ```
+
+### Step 3: Install the Agent Fleet UI plugin in Buzz Desktop
+
+On every Buzz Desktop client where you want to view the fleet dashboard (including laptops that run no local seats):
+
+1. Open **Settings → Plugins → Manage plugins → Add**.
+2. Enter `https://github.com/Pagoda-Technology-Group/buzz-agent-fleet` under **Git or GitHub repository**, click **Find**, select **Agent Fleet**, and install.
+3. Open **Agent fleet** from the Buzz sidebar and confirm your seats appear with host labels, underlying models, activity strips, and heartbeats.
 
 ## Configuration
 
