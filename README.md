@@ -1,6 +1,6 @@
 # buzz-seat-telemetry
 
-`buzz-seat-telemetry` tails local agent harness transcripts (Claude Code, Codex, and Goose) hosted by Buzz Desktop and publishes live activity as NIP-44 encrypted kind-24200 observer frames signed per seat. Your other Buzz clients (Agent Activity, Agent Stats, and Agent Fleet) receive turns, tool calls, failures, heartbeats, and optional short summaries in real time.
+`buzz-seat-telemetry` tails local agent harness transcripts (Claude Code, Codex, and Goose) hosted by Buzz Desktop and publishes live activity as NIP-44 encrypted kind-24200 observer frames signed per seat. Your other Buzz clients (Agent Activity and [Agent Fleet](https://github.com/Pagoda-Technology-Group/buzz-agent-stats)) receive turns, tool calls, failures, heartbeats, and optional short summaries in real time.
 
 ## Architecture
 
