@@ -1,0 +1,933 @@
+//! Fail-closed transcript tailers for Claude Code, Codex, and Goose seats.
+//! Unrecognized records are skipped rather than guessed at.
+
+use crate::dash::{self, Pending, Tokens, TurnFacts};
+use crate::frame::{tool_update, Envelope};
+use anyhow::{Context, Result};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+
+/// Maximum tool-call IDs tracked simultaneously inside one turn.
+const MAX_TURN_TOOL_NAMES: usize = 512;
+
+/// One parsed envelope with the cursor source/position that produced it.
+#[derive(Debug, Clone)]
+pub struct Item {
+    pub seat: String,
+    pub source: String,
+    pub pos: u64,
+    pub env: Envelope,
+}
+
+/// Conversation routing for a harness session.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Route {
+    pub seat: String,
+    pub channel: Option<String>,
+    pub thread_root: Option<String>,
+}
+
+fn is_uuid(s: &str) -> bool {
+    s.len() == 36 && s.bytes().filter(|b| *b == b'-').count() == 4
+}
+
+fn is_hex64(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Parses `"channel"` or `"channel/threadRootHex64"` into `(channel, thread_root)`.
+pub fn split_conversation(conv: &str) -> (Option<String>, Option<String>) {
+    let mut parts = conv.splitn(2, '/');
+    let ch = parts.next().filter(|c| is_uuid(c)).map(str::to_string);
+    let root = parts.next().filter(|r| is_hex64(r)).map(str::to_string);
+    (ch, root)
+}
+
+pub fn envelope(
+    kind: &str,
+    ts: &str,
+    route: &Route,
+    session: &str,
+    turn: &str,
+    payload: Value,
+) -> Envelope {
+    let mut payload = payload;
+    if let (Some(root), Value::Object(map)) = (&route.thread_root, &mut payload) {
+        map.entry("threadRootEventId")
+            .or_insert_with(|| Value::String(root.clone()));
+    }
+    Envelope {
+        seq: 0,
+        timestamp: ts.to_string(),
+        kind: kind.to_string(),
+        agent_index: None,
+        channel_id: route.channel.clone(),
+        session_id: Some(session.to_string()),
+        turn_id: Some(turn.to_string()),
+        started_at: None,
+        payload,
+        summarize: None,
+    }
+}
+
+fn ms(ts: &str) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc3339(ts)
+        .ok()
+        .map(|t| t.timestamp_millis())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn end(
+    kind: &str,
+    ts: &str,
+    route: &Route,
+    session: &str,
+    turn: &str,
+    mut payload: Value,
+    st: &mut TurnState,
+    error: Option<&str>,
+) -> Envelope {
+    let facts = std::mem::take(&mut st.facts);
+    st.names.clear();
+    st.prompt_open = false;
+    payload["dash"] = dash::dash(&facts, ms(ts).unwrap_or(0), error, "");
+    let mut e = envelope(kind, ts, route, session, turn, payload);
+    e.summarize = dash::summary_input(&facts).map(|input| Pending {
+        input,
+        error: error.map(str::to_string),
+    });
+    e
+}
+
+fn begin(st: &mut TurnState, turn: &str, ts: &str) {
+    st.turn = Some(turn.to_string());
+    st.names.clear();
+    st.facts = TurnFacts {
+        started_ms: ms(ts),
+        ..TurnFacts::default()
+    };
+}
+
+fn record_tool_name(st: &mut TurnState, id: &str, name: &str) {
+    if !id.is_empty() && st.names.len() < MAX_TURN_TOOL_NAMES {
+        st.names.insert(id.to_string(), name.to_string());
+    }
+}
+
+fn unix_rfc3339(secs: i64) -> String {
+    chrono::DateTime::from_timestamp(secs, 0)
+        .unwrap_or_default()
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+// ---------------------------------------------------------------------------
+// Routing tables read from Buzz Desktop's non-secret agents/state store.
+
+/// Claude Code session routes (`sessionId -> Route`), supporting both:
+/// - stock `buzz.claude-code.sessions.v1:<seat_pubkey>`
+/// - `kvncrw.buzz-claude-subscription/session/v1/[seat, relay, conversation]`
+pub fn claude_routes(state_dir: &Path) -> HashMap<String, Route> {
+    let mut out = HashMap::new();
+    let Ok(dir) = std::fs::read_dir(state_dir) else {
+        return out;
+    };
+    for entry in dir.flatten() {
+        let raw_name = entry.file_name().to_string_lossy().to_string();
+        let decoded_name = percent_decode(&raw_name);
+        let is_stock = decoded_name.starts_with("buzz.claude-code.sessions.v1");
+        let is_sub =
+            raw_name.starts_with("kvncrw.buzz-claude-subscription") || raw_name.starts_with('~');
+        if !is_stock && !is_sub {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(entry.path()) else {
+            continue;
+        };
+        let Ok(v) = serde_json::from_str::<Value>(&text) else {
+            continue;
+        };
+        let (key, value) = match v.get("key").and_then(Value::as_str) {
+            Some(k) => (
+                k.to_string(),
+                v.get("value")
+                    .and_then(Value::as_str)
+                    .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                    .or_else(|| v.get("value").cloned()),
+            ),
+            None => (decoded_name, Some(v)),
+        };
+
+        // 1. Stock Buzz Claude Code: `buzz.claude-code.sessions.v1:<agent>`
+        if let Some(rest) = key.strip_prefix("buzz.claude-code.sessions.v1:") {
+            let Some(seat) = rest.rsplit(':').next().filter(|s| is_hex64(s)) else {
+                continue;
+            };
+            let Some(map) = value.as_ref().and_then(Value::as_object) else {
+                continue;
+            };
+            for (conv, rec) in map {
+                let Some(id) = rec.get("id").and_then(Value::as_str) else {
+                    continue;
+                };
+                let (channel, thread_root) = split_conversation(conv);
+                out.insert(
+                    id.to_string(),
+                    Route {
+                        seat: seat.to_string(),
+                        channel,
+                        thread_root,
+                    },
+                );
+            }
+            continue;
+        }
+
+        // 2. Claude subscription plugin: `kvncrw.buzz-claude-subscription/session/v1/[seat, relay, conv]`
+        if let Some(arr) = key.strip_prefix("kvncrw.buzz-claude-subscription/session/v1/") {
+            let Ok(arr) = serde_json::from_str::<Vec<String>>(arr) else {
+                continue;
+            };
+            let (Some(seat), Some(conv)) = (arr.first().filter(|s| is_hex64(s)), arr.get(2)) else {
+                continue;
+            };
+            let Some(id) = value
+                .as_ref()
+                .and_then(|v| v.get("id"))
+                .and_then(Value::as_str)
+            else {
+                continue;
+            };
+            let (channel, thread_root) = split_conversation(conv);
+            out.insert(
+                id.to_string(),
+                Route {
+                    seat: seat.clone(),
+                    channel,
+                    thread_root,
+                },
+            );
+        }
+    }
+    out
+}
+
+/// Codex sessions (`threadId -> Route`) from `buzz.codex.sessions.v20:<relay>:<owner>:<seat>`.
+pub fn codex_routes(state_dir: &Path) -> HashMap<String, Route> {
+    let mut out = HashMap::new();
+    let Ok(dir) = std::fs::read_dir(state_dir) else {
+        return out;
+    };
+    for entry in dir.flatten() {
+        let name = percent_decode(&entry.file_name().to_string_lossy());
+        let Some(rest) = name.strip_prefix("buzz.codex.sessions.v20:") else {
+            continue;
+        };
+        let Some(seat) = rest.rsplit(':').next().filter(|s| is_hex64(s)) else {
+            continue;
+        };
+        let Ok(text) = std::fs::read_to_string(entry.path()) else {
+            continue;
+        };
+        let Ok(v) = serde_json::from_str::<Value>(&text) else {
+            continue;
+        };
+        let v = match v.get("value") {
+            Some(Value::String(s)) => serde_json::from_str::<Value>(s).unwrap_or(Value::Null),
+            Some(other) => other.clone(),
+            None => v,
+        };
+        let Some(map) = v.as_object() else { continue };
+        for (conv, rec) in map {
+            let Some(thread) = rec.get("threadId").and_then(Value::as_str) else {
+                continue;
+            };
+            let parts: Vec<String> = serde_json::from_str(conv).unwrap_or_default();
+            let channel = parts.first().filter(|c| is_uuid(c)).cloned();
+            let thread_root = parts.get(1).filter(|r| is_hex64(r)).cloned();
+            out.insert(
+                thread.to_string(),
+                Route {
+                    seat: seat.to_string(),
+                    channel,
+                    thread_root,
+                },
+            );
+        }
+    }
+    out
+}
+
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let Ok(x) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                out.push(x);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+// ---------------------------------------------------------------------------
+// JSONL tailing shared by Claude and Codex.
+
+/// Reads complete newline-terminated lines from `pos`; leaves partial trailing
+/// lines for the next pass. Restarts at 0 if the file was truncated/replaced.
+pub fn read_lines(path: &Path, pos: u64) -> Result<Vec<(String, u64)>> {
+    let mut f = std::fs::File::open(path).with_context(|| path.display().to_string())?;
+    let len = f.metadata()?.len();
+    let start = if len < pos { 0 } else { pos };
+    f.seek(SeekFrom::Start(start))?;
+    let mut r = BufReader::new(f);
+    let mut out = Vec::new();
+    let mut off = start;
+    loop {
+        let mut line = String::new();
+        let n = r.read_line(&mut line)?;
+        if n == 0 || !line.ends_with('\n') {
+            break;
+        }
+        off += n as u64;
+        out.push((line, off));
+    }
+    Ok(out)
+}
+
+#[derive(Default, Debug, Clone)]
+pub struct TurnState {
+    pub turn: Option<String>,
+    pub names: HashMap<String, String>,
+    pub facts: TurnFacts,
+    pub prompt_open: bool,
+    pub codex_total: Option<u64>,
+}
+
+fn text_of(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) => Some(s.clone()),
+        Value::Array(a) => Some(
+            a.iter()
+                .filter_map(|x| x.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        ),
+        _ => None,
+    }
+}
+
+/// Parses one Claude Code JSONL record into observer envelopes.
+pub fn parse_claude(
+    rec: &Value,
+    session: &str,
+    route: &Route,
+    st: &mut TurnState,
+) -> Vec<Envelope> {
+    let mut out = Vec::new();
+    if rec.get("isSidechain").and_then(Value::as_bool) == Some(true) {
+        return out;
+    }
+    let ts = rec
+        .get("timestamp")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if ts.is_empty() {
+        return out;
+    }
+    let ty = rec.get("type").and_then(Value::as_str).unwrap_or_default();
+    let msg = rec.get("message").cloned().unwrap_or(Value::Null);
+    let content = msg.get("content").cloned().unwrap_or(Value::Null);
+    match ty {
+        "user" => {
+            let blocks = content.as_array().cloned().unwrap_or_default();
+            let results: Vec<&Value> = blocks
+                .iter()
+                .filter(|b| b["type"] == "tool_result")
+                .collect();
+            if results.is_empty() {
+                let turn = rec
+                    .get("promptId")
+                    .or_else(|| rec.get("uuid"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                if turn.is_empty() {
+                    return out;
+                }
+                if st.turn.as_deref() != Some(turn.as_str()) {
+                    begin(st, &turn, ts);
+                    let mut e = envelope("turn_started", ts, route, session, &turn, json!({}));
+                    e.started_at = Some(ts.to_string());
+                    out.push(e);
+                }
+                if let Some(t) = text_of(&content) {
+                    st.facts.see_prompt(&t);
+                }
+            } else {
+                if st.turn.is_none() {
+                    let Some(p) = rec.get("promptId").and_then(Value::as_str) else {
+                        return out;
+                    };
+                    begin(st, p, ts);
+                    out.push(envelope(
+                        "turn_started",
+                        ts,
+                        route,
+                        session,
+                        p,
+                        json!({"adopted": true}),
+                    ));
+                }
+                let turn = st.turn.clone().expect("turn");
+                for b in results {
+                    let id = b["tool_use_id"].as_str().unwrap_or_default();
+                    let status = if b["is_error"].as_bool() == Some(true) {
+                        st.facts.last_tool_failed = true;
+                        "failed"
+                    } else {
+                        "completed"
+                    };
+                    let output = text_of(&b["content"]).map(Value::String);
+                    let name = st.names.remove(id);
+                    out.push(envelope(
+                        "acp_read",
+                        ts,
+                        route,
+                        session,
+                        &turn,
+                        tool_update(session, id, name.as_deref(), status, None, output.as_ref()),
+                    ));
+                }
+            }
+        }
+        "assistant" => {
+            let Some(turn) = st.turn.clone() else {
+                return out;
+            };
+            if rec.get("isApiErrorMessage").and_then(Value::as_bool) == Some(true) {
+                let text = text_of(&content).unwrap_or_default();
+                out.push(end(
+                    "turn_error",
+                    ts,
+                    route,
+                    session,
+                    &turn,
+                    json!({"error": crate::frame::scrub(&text)}),
+                    st,
+                    Some(&text),
+                ));
+                st.turn = None;
+                return out;
+            }
+            if let Some(m) = msg.get("model").and_then(Value::as_str) {
+                st.facts.see_model(m);
+            }
+            if let Some(u) = msg.get("usage").filter(|u| u.is_object()) {
+                let id = msg.get("id").and_then(Value::as_str).unwrap_or_default();
+                if id.is_empty() || st.facts.usage_ids.insert(id.to_string()) {
+                    let n = |k: &str| u.get(k).and_then(Value::as_u64).unwrap_or(0);
+                    let (cr, cw) = (
+                        n("cache_read_input_tokens"),
+                        n("cache_creation_input_tokens"),
+                    );
+                    st.facts.see_usage(Tokens {
+                        input: n("input_tokens") + cr + cw,
+                        output: n("output_tokens"),
+                        cache_read: cr,
+                        cache_write: cw,
+                    });
+                }
+            }
+            for b in content.as_array().cloned().unwrap_or_default() {
+                if b["type"] == "text" {
+                    if let Some(t) = b["text"].as_str() {
+                        st.facts.see_text(t);
+                    }
+                }
+                if b["type"] == "tool_use" {
+                    let id = b["id"].as_str().unwrap_or_default();
+                    let name = b["name"].as_str().unwrap_or("tool");
+                    st.facts.see_tool(name);
+                    record_tool_name(st, id, name);
+                    out.push(envelope(
+                        "acp_read",
+                        ts,
+                        route,
+                        session,
+                        &turn,
+                        tool_update(session, id, Some(name), "pending", Some(&b["input"]), None),
+                    ));
+                }
+            }
+            if msg.get("stop_reason").and_then(Value::as_str) == Some("end_turn") {
+                out.push(end(
+                    "turn_completed",
+                    ts,
+                    route,
+                    session,
+                    &turn,
+                    json!({"outcome": "completed"}),
+                    st,
+                    None,
+                ));
+                st.turn = None;
+            }
+        }
+        "system"
+            if rec.get("subtype").and_then(Value::as_str) == Some("api_error")
+                && st.turn.is_some()
+                && rec.get("retryAttempt").is_some() =>
+        {
+            let error = rec.get("error").map(|e| e.to_string()).unwrap_or_default();
+            st.facts.see_retry(&error);
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Parses one Codex rollout JSONL record into observer envelopes.
+pub fn parse_codex(rec: &Value, session: &str, route: &Route, st: &mut TurnState) -> Vec<Envelope> {
+    let mut out = Vec::new();
+    let ts = rec
+        .get("timestamp")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let p = rec.get("payload").cloned().unwrap_or(Value::Null);
+    if ts.is_empty() {
+        return out;
+    }
+    let pty = p.get("type").and_then(Value::as_str).unwrap_or_default();
+    if st.turn.is_none() && pty != "task_started" && pty != "task_complete" {
+        if let Some(t) = p.get("turn_id").and_then(Value::as_str) {
+            begin(st, t, ts);
+            out.push(envelope(
+                "turn_started",
+                ts,
+                route,
+                session,
+                t,
+                json!({"adopted": true}),
+            ));
+        }
+    }
+    match (
+        rec.get("type").and_then(Value::as_str).unwrap_or_default(),
+        pty,
+    ) {
+        ("event_msg", "task_started") => {
+            let Some(turn) = p["turn_id"].as_str() else {
+                return out;
+            };
+            begin(st, turn, ts);
+            let mut e = envelope("turn_started", ts, route, session, turn, json!({}));
+            e.started_at = Some(ts.to_string());
+            out.push(e);
+        }
+        ("response_item", "message") => {
+            let text = p["content"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|c| c["text"].as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+                .unwrap_or_default();
+            match p["role"].as_str() {
+                Some("user") => st.facts.see_prompt(&text),
+                Some("assistant") => st.facts.see_text(&text),
+                _ => {}
+            }
+        }
+        ("event_msg", "task_complete") => {
+            let turn = p["turn_id"]
+                .as_str()
+                .map(str::to_string)
+                .or_else(|| st.turn.clone());
+            if let Some(turn) = turn {
+                if let Some(t) = p["last_agent_message"].as_str() {
+                    st.facts.see_text(t);
+                }
+                out.push(end(
+                    "turn_completed",
+                    ts,
+                    route,
+                    session,
+                    &turn,
+                    json!({"outcome": "completed", "durationMs": p["duration_ms"]}),
+                    st,
+                    None,
+                ));
+            }
+            st.turn = None;
+        }
+        ("event_msg", "turn_aborted") => {
+            if let Some(turn) = st.turn.take() {
+                out.push(end(
+                    "turn_completed",
+                    ts,
+                    route,
+                    session,
+                    &turn,
+                    json!({"outcome": "cancelled"}),
+                    st,
+                    None,
+                ));
+            }
+        }
+        ("event_msg", "error") | ("event_msg", "stream_error") => {
+            if let Some(turn) = st.turn.take() {
+                let msg = p["message"].as_str().unwrap_or("error");
+                out.push(end(
+                    "turn_error",
+                    ts,
+                    route,
+                    session,
+                    &turn,
+                    json!({"error": crate::frame::scrub(msg)}),
+                    st,
+                    Some(msg),
+                ));
+            }
+        }
+        ("turn_context", _) => {
+            if let Some(m) = p.get("model").and_then(Value::as_str) {
+                st.facts.see_model(m);
+            }
+        }
+        ("event_msg", "token_count") => {
+            let info = &p["info"];
+            let total = info["total_token_usage"]["total_tokens"].as_u64();
+            let last = &info["last_token_usage"];
+            if st.turn.is_some() && last.is_object() && (total.is_none() || total != st.codex_total)
+            {
+                st.codex_total = total;
+                let n = |k: &str| last.get(k).and_then(Value::as_u64).unwrap_or(0);
+                st.facts.see_usage(Tokens {
+                    input: n("input_tokens"),
+                    output: n("output_tokens"),
+                    cache_read: n("cached_input_tokens"),
+                    cache_write: n("cache_write_input_tokens"),
+                });
+            }
+        }
+        ("event_msg", "item_completed") => {
+            let item = &p["item"];
+            if st.turn.is_some()
+                && item["type"] == "DynamicToolCall"
+                && item["tool"].as_str().is_some_and(crate::dash::is_send)
+            {
+                st.facts.posts = st.facts.posts.saturating_add(1);
+            }
+        }
+        ("response_item", "custom_tool_call")
+        | ("response_item", "function_call")
+        | ("response_item", "local_shell_call") => {
+            let Some(turn) = st.turn.clone() else {
+                return out;
+            };
+            let id = p["call_id"].as_str().unwrap_or_default();
+            let name = p["name"].as_str().unwrap_or(if pty == "local_shell_call" {
+                "local_shell"
+            } else {
+                "tool"
+            });
+            let input = p
+                .get("input")
+                .or_else(|| p.get("arguments"))
+                .or_else(|| p.get("action"))
+                .cloned()
+                .unwrap_or(Value::Null);
+            st.facts.see_tool(name);
+            record_tool_name(st, id, name);
+            out.push(envelope(
+                "acp_read",
+                ts,
+                route,
+                session,
+                &turn,
+                tool_update(session, id, Some(name), "pending", Some(&input), None),
+            ));
+        }
+        ("response_item", "custom_tool_call_output")
+        | ("response_item", "function_call_output") => {
+            let Some(turn) = st.turn.clone() else {
+                return out;
+            };
+            let id = p["call_id"].as_str().unwrap_or_default();
+            let output = p.get("output").cloned();
+            let name = st.names.remove(id);
+            out.push(envelope(
+                "acp_read",
+                ts,
+                route,
+                session,
+                &turn,
+                tool_update(
+                    session,
+                    id,
+                    name.as_deref(),
+                    "completed",
+                    None,
+                    output.as_ref(),
+                ),
+            ));
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Parses one Goose SQLite message row into observer envelopes.
+pub fn parse_goose(
+    row_id: i64,
+    role: &str,
+    created: i64,
+    content: &Value,
+    session: &str,
+    route: &Route,
+    st: &mut TurnState,
+) -> Vec<Envelope> {
+    let mut out = Vec::new();
+    let ts = unix_rfc3339(created);
+    let items = content.as_array().cloned().unwrap_or_default();
+    let has = |t: &str| items.iter().any(|i| i["type"] == t);
+    let tooling = has("toolRequest") || has("toolResponse");
+    if role == "assistant" && has("error") {
+        let message = items
+            .iter()
+            .filter(|i| i["type"] == "error")
+            .filter_map(|i| i["message"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let turn = match st.turn.clone() {
+            Some(t) => t,
+            None => {
+                let t = format!("{session}:{row_id}");
+                begin(st, &t, &ts);
+                out.push(envelope(
+                    "turn_started",
+                    &ts,
+                    route,
+                    session,
+                    &t,
+                    json!({"adopted": true}),
+                ));
+                t
+            }
+        };
+        out.push(end(
+            "turn_error",
+            &ts,
+            route,
+            session,
+            &turn,
+            json!({"error": crate::frame::scrub(&message)}),
+            st,
+            Some(&message),
+        ));
+        st.turn = None;
+        return out;
+    }
+    if st.turn.is_none() && tooling {
+        let turn = format!("{session}:{row_id}");
+        begin(st, &turn, &ts);
+        out.push(envelope(
+            "turn_started",
+            &ts,
+            route,
+            session,
+            &turn,
+            json!({"adopted": true}),
+        ));
+    }
+    match role {
+        "user" if has("toolResponse") => {
+            let Some(turn) = st.turn.clone() else {
+                return out;
+            };
+            for i in items.iter().filter(|i| i["type"] == "toolResponse") {
+                let id = i["id"].as_str().unwrap_or_default();
+                let ok = i["toolResult"]["status"] == "success"
+                    && i["toolResult"]["value"]["isError"] != true;
+                if !ok {
+                    st.facts.last_tool_failed = true;
+                }
+                let output = text_of(&i["toolResult"]["value"]["content"]).map(Value::String);
+                let name = st.names.remove(id);
+                out.push(envelope(
+                    "acp_read",
+                    &ts,
+                    route,
+                    session,
+                    &turn,
+                    tool_update(
+                        session,
+                        id,
+                        name.as_deref(),
+                        if ok { "completed" } else { "failed" },
+                        None,
+                        output.as_ref(),
+                    ),
+                ));
+            }
+        }
+        "user" if has("text") => {
+            if !(st.prompt_open && st.turn.is_some()) {
+                let turn = format!("{session}:{row_id}");
+                begin(st, &turn, &ts);
+                let mut e = envelope("turn_started", &ts, route, session, &turn, json!({}));
+                e.started_at = Some(ts.clone());
+                out.push(e);
+            }
+            st.prompt_open = true;
+            if let Some(t) = text_of(content) {
+                st.facts.see_prompt(&t);
+            }
+        }
+        "assistant" => {
+            st.prompt_open = false;
+            let Some(turn) = st.turn.clone() else {
+                return out;
+            };
+            if let Some(t) = text_of(content) {
+                st.facts.see_text(&t);
+            }
+            for i in items.iter().filter(|i| i["type"] == "toolRequest") {
+                let id = i["id"].as_str().unwrap_or_default();
+                let call = &i["toolCall"]["value"];
+                let name = call["name"].as_str().unwrap_or("tool");
+                st.facts.see_tool(name);
+                record_tool_name(st, id, name);
+                out.push(envelope(
+                    "acp_read",
+                    &ts,
+                    route,
+                    session,
+                    &turn,
+                    tool_update(
+                        session,
+                        id,
+                        Some(name),
+                        "pending",
+                        Some(&call["arguments"]),
+                        None,
+                    ),
+                ));
+            }
+            if !has("toolRequest") && has("text") {
+                out.push(end(
+                    "turn_completed",
+                    &ts,
+                    route,
+                    session,
+                    &turn,
+                    json!({"outcome": "completed"}),
+                    st,
+                    None,
+                ));
+                st.turn = None;
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Lists `.jsonl` files under `root` up to `depth` subdirectories deep.
+pub fn transcripts(root: &Path, depth: usize) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let Ok(dir) = std::fs::read_dir(root) else {
+        return out;
+    };
+    for e in dir.flatten() {
+        let p = e.path();
+        if p.is_dir() && depth > 0 {
+            out.extend(transcripts(&p, depth - 1));
+        } else if p.extension().is_some_and(|x| x == "jsonl") {
+            out.push(p);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn route() -> Route {
+        Route {
+            seat: "s".into(),
+            channel: Some("11111111-1111-4111-8111-111111111111".into()),
+            thread_root: Some("a".repeat(64)),
+        }
+    }
+
+    #[test]
+    fn claude_turn_tool_and_end_clears_orphaned_tool_names() {
+        let r = route();
+        let mut st = TurnState::default();
+        let recs = [
+            json!({"type":"user","timestamp":"2026-12-01T12:00:00Z","promptId":"p1","message":{"content":"hi"}}),
+            json!({"type":"assistant","timestamp":"2026-12-01T12:00:01Z","message":{"content":[{"type":"tool_use","id":"tu1","name":"Bash","input":{"command":"ls"}},{"type":"tool_use","id":"orphan","name":"Read","input":{}}],"stop_reason":"tool_use"}}),
+            json!({"type":"user","timestamp":"2026-12-01T12:00:02Z","promptId":"p1","message":{"content":[{"type":"tool_result","tool_use_id":"tu1","content":"ok"}]}}),
+            json!({"type":"assistant","timestamp":"2026-12-01T12:00:03Z","message":{"content":[{"type":"text","text":"done"}],"stop_reason":"end_turn"}}),
+        ];
+        let evs: Vec<Envelope> = recs
+            .iter()
+            .flat_map(|x| parse_claude(x, "sess", &r, &mut st))
+            .collect();
+        assert_eq!(evs.last().unwrap().kind, "turn_completed");
+        assert!(
+            st.names.is_empty(),
+            "orphaned tool IDs must clear on turn end"
+        );
+    }
+
+    #[test]
+    fn claude_routes_reads_both_stock_and_subscription_formats() {
+        let dir = tempfile::tempdir().unwrap();
+        let seat_a = "a".repeat(64);
+        let seat_b = "b".repeat(64);
+        let ch = "11111111-1111-4111-8111-111111111111";
+        std::fs::write(
+            dir.path()
+                .join(format!("buzz.claude-code.sessions.v1%3A{seat_a}")),
+            json!({ ch: { "id": "stock-sess" } }).to_string(),
+        )
+        .unwrap();
+        let sub_key = format!(
+            "kvncrw.buzz-claude-subscription/session/v1/[\"{seat_b}\",\"wss://relay.example.invalid\",\"{ch}\"]"
+        );
+        std::fs::write(
+            dir.path().join("~sub.json"),
+            json!({ "key": sub_key, "value": "{\"id\":\"sub-sess\"}" }).to_string(),
+        )
+        .unwrap();
+        let routes = claude_routes(dir.path());
+        assert_eq!(routes["stock-sess"].seat, seat_a);
+        assert_eq!(routes["sub-sess"].seat, seat_b);
+    }
+
+    #[test]
+    fn conversation_split_validates_uuid_and_hex64() {
+        let root = "b".repeat(64);
+        assert_eq!(
+            split_conversation(&format!("11111111-1111-4111-8111-111111111111/{root}")),
+            (
+                Some("11111111-1111-4111-8111-111111111111".into()),
+                Some(root)
+            )
+        );
+        assert_eq!(split_conversation("not-a-channel"), (None, None));
+    }
+}

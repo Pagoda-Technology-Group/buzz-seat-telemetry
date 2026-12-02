@@ -1,0 +1,37 @@
+[package]
+name = "buzz-seat-telemetry"
+version = "0.2.0"
+edition = "2021"
+license = "MIT"
+description = "Telemetry bridge publishing local Buzz desktop agent seat activity as encrypted kind-24200 observer frames"
+repository = "https://github.com/Pagoda-Technology-Group/buzz-seat-telemetry"
+publish = false
+
+# buzz crates pinned by immutable git rev: block/buzz e5dee91c (Relay 0.2.1).
+[dependencies]
+buzz-core = { git = "https://github.com/block/buzz", rev = "e5dee91c90fdc5f81f04fd609b7c99e31fa7570f" }
+buzz-sdk = { git = "https://github.com/block/buzz", rev = "e5dee91c90fdc5f81f04fd609b7c99e31fa7570f" }
+buzz-ws-client = { git = "https://github.com/block/buzz", rev = "e5dee91c90fdc5f81f04fd609b7c99e31fa7570f" }
+nostr = { version = "0.44", features = ["nip44"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "signal", "fs", "net", "process"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+chrono = "0.4"
+zeroize = "1.8"
+rusqlite = { version = "0.32", features = ["bundled"] }
+regex = "1"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+sha2 = "0.10"
+hex = "0.4"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+secret-service = { version = "4", features = ["rt-tokio-crypto-rust"] }
+
+[dev-dependencies]
+tokio-tungstenite = "0.29"
+futures-util = "0.3"
+tempfile = "3"

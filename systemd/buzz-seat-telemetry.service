@@ -1,0 +1,21 @@
+[Unit]
+Description=Buzz seat telemetry bridge (local seats -> kind-24200 observer frames)
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/lib/buzz-seat-telemetry/buzz-seat-telemetry run
+Restart=always
+RestartSec=5
+# Stop waits until acked cursors are persisted (bounded in run.rs).
+TimeoutStopSec=60
+Environment=RUST_LOG=info
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=%h/.local/state/buzz-seat-telemetry
+RestrictSUIDSGID=yes
+
+[Install]
+WantedBy=default.target
