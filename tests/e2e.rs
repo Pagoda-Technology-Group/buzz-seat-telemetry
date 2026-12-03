@@ -1074,6 +1074,7 @@ fn e2e_goose_final_send_closes_turn_across_all_edge_cases() {
     for sid in [
         "s-final-eof",
         "s-final-continues",
+        "s-final-post-tool-eof",
         "s-final-failed",
         "s-final-next-user",
         "s-nonfinal",
@@ -1294,4 +1295,60 @@ fn e2e_goose_final_send_closes_turn_across_all_edge_cases() {
         bridge.poll().is_empty(),
         "non-final send must not close turn"
     );
+
+    // 6. Real crashout shape: send(final: true) succeeds -> follow-up assistant
+    // toolRequest (readback/mem) -> toolResponse -> EOF with no closing text.
+    let t5 = 1_796_268_600_i64;
+    insert(
+        "s-final-post-tool-eof",
+        "user",
+        t5,
+        json!([{"type": "text", "text": &prompt}]),
+    );
+    insert(
+        "s-final-post-tool-eof",
+        "assistant",
+        t5 + 5,
+        send_req("c6a", "buzz__send", Some(true)),
+    );
+    insert("s-final-post-tool-eof", "user", t5 + 5, tool_ok("c6a"));
+    let items = bridge.poll();
+    let post_tool_turn = items[0].env.turn_id.clone().unwrap();
+    assert_eq!(items.len(), 3);
+    insert(
+        "s-final-post-tool-eof",
+        "assistant",
+        t5 + 8,
+        json!([
+            {"type": "thinking", "thinking": "recording memory"},
+            {"type": "toolRequest", "id": "c6b", "toolCall": {"status": "success", "value": {"name": "buzz__mem_set", "arguments": {}}}}
+        ]),
+    );
+    insert("s-final-post-tool-eof", "user", t5 + 9, tool_ok("c6b"));
+    let items = bridge.poll();
+    let kinds: Vec<&str> = items.iter().map(|i| i.env.kind.as_str()).collect();
+    assert_eq!(kinds, ["acp_read", "acp_read"]);
+    assert!(items
+        .iter()
+        .all(|i| i.env.turn_id.as_deref() == Some(post_tool_turn.as_str())));
+    assert!(bridge.poll().is_empty());
+    std::thread::sleep(Duration::from_millis(300));
+    let items = bridge.poll();
+    assert_eq!(
+        items.len(),
+        1,
+        "expected turn_completed after post-final toolResponse EOF"
+    );
+    assert_eq!(items[0].env.kind, "turn_completed");
+    assert_eq!(
+        items[0].env.turn_id.as_deref(),
+        Some(post_tool_turn.as_str())
+    );
+    assert_eq!(items[0].env.timestamp, "2026-12-03T03:30:09.000Z");
+    let dash = &items[0].env.payload["dash"];
+    assert_eq!(dash["result"], "ok");
+    assert_eq!(dash["posts"], 1);
+    assert_eq!(dash["tools"], 2);
+    assert_eq!(dash["workMs"], 9_000);
+    assert!(bridge.poll().is_empty());
 }

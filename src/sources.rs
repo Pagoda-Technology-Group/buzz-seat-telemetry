@@ -319,8 +319,10 @@ pub struct TurnState {
     pub agy_last: Option<String>,
     /// Goose `send`/`reply_in_subthread` tool call IDs marked `final: true`.
     pub goose_final_ids: HashSet<String>,
-    /// Timestamp of a succeeded Goose `final: true` message tool response,
-    /// awaiting either a follow-up row or the idle-grace close.
+    /// Timestamp of the last row after a succeeded Goose `final: true` message
+    /// tool response. Stays armed through follow-up tool calls (readback,
+    /// memory writes) and refreshes to each follow-up row's timestamp until the
+    /// turn closes on closing assistant text, next user prompt, or idle grace.
     pub goose_final_at: Option<String>,
 }
 
@@ -821,7 +823,9 @@ pub fn parse_goose(
             let Some(turn) = st.turn.clone() else {
                 return out;
             };
-            st.goose_final_at = None;
+            if st.goose_final_at.is_some() {
+                st.goose_final_at = Some(ts.clone());
+            }
             if let Some(t) = text_of(content) {
                 st.facts.see_text(&t);
             }
