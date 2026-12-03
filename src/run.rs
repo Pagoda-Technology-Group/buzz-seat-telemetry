@@ -232,6 +232,31 @@ impl SeatLane {
 
 type Written = (dash::Job<Envelope>, Result<String>);
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum AgyEndAction {
+    Wait,
+    Finish,
+    Abandon,
+}
+
+fn agy_end_action(st: &TurnState, ended_for: Duration, silent_for: Duration) -> AgyEndAction {
+    if st.agy_last_error {
+        return if silent_for > AGY_TURN_IDLE {
+            AgyEndAction::Abandon
+        } else {
+            AgyEndAction::Wait
+        };
+    }
+    if st.agy_last_planner && st.agy_pending.is_empty() {
+        return AgyEndAction::Finish;
+    }
+    if ended_for >= AGY_END_GRACE {
+        AgyEndAction::Abandon
+    } else {
+        AgyEndAction::Wait
+    }
+}
+
 struct Summaries {
     config: Option<SummaryConfig>,
     client: reqwest::Client,
@@ -930,14 +955,26 @@ impl Bridge {
                 continue;
             }
             let ended_status = agy_run_status(&self.paths.agy_brain, &conv);
+            let mut ended_action = AgyEndAction::Wait;
             let why = match ended_status.as_ref() {
                 Some((status, killed)) if status != "CASCADE_RUN_STATUS_RUNNING" => {
-                    let quiet = std::fs::metadata(&p)
-                        .and_then(|m| m.modified())
-                        .ok()
-                        .and_then(|written| written.elapsed().ok())
-                        .is_some_and(|elapsed| elapsed >= AGY_END_GRACE);
-                    quiet.then_some(if *killed {
+                    let since = *self.agy_idle.entry(key.clone()).or_insert(now);
+                    let silent_for = self
+                        .turns
+                        .get(&key)
+                        .map_or(Duration::ZERO, |(_, touched)| now.duration_since(*touched));
+                    ended_action = if *killed {
+                        if now.duration_since(since) >= AGY_END_GRACE {
+                            AgyEndAction::Abandon
+                        } else {
+                            AgyEndAction::Wait
+                        }
+                    } else {
+                        self.turns.get(&key).map_or(AgyEndAction::Wait, |(st, _)| {
+                            agy_end_action(st, now.duration_since(since), silent_for)
+                        })
+                    };
+                    (ended_action != AgyEndAction::Wait).then_some(if *killed {
                         "agy run was killed"
                     } else {
                         "agy run ended without a final response"
@@ -969,9 +1006,7 @@ impl Bridge {
                 .map(|t| t.with_timezone(&chrono::Utc));
             let ended = written.max(last).unwrap_or_else(chrono::Utc::now);
             let ts = ended.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-            let ended_cleanly = ended_status
-                .is_some_and(|(status, killed)| status != "CASCADE_RUN_STATUS_RUNNING" && !killed);
-            let env = if ended_cleanly {
+            let env = if ended_action == AgyEndAction::Finish {
                 sources::agy_finish(&conv, route, st, &ts, why)
             } else {
                 sources::agy_abandon(&conv, route, st, &ts, why)
@@ -1366,6 +1401,72 @@ fn goose_max_id(db: &Path) -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn agy_fixture() -> Vec<Value> {
+        let mut rows: Vec<Value> = include_str!("../tests/fixtures/agy-7d3e4828-tail.jsonl")
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        rows.sort_by_key(|row| row["step_index"].as_u64());
+        rows
+    }
+
+    fn agy_route() -> Route {
+        Route {
+            seat: "s".into(),
+            channel: None,
+            thread_root: None,
+        }
+    }
+
+    #[test]
+    fn ended_status_waits_past_grace_for_retry_after_error() {
+        let rows = agy_fixture();
+        let route = agy_route();
+        let mut st = TurnState::default();
+        for row in &rows[..14] {
+            sources::parse_agy(row, "7d3e4828", &route, Some("prompt"), &mut st);
+        }
+        assert!(st.agy_last_error);
+        assert_eq!(
+            agy_end_action(&st, Duration::from_secs(6), Duration::from_secs(6)),
+            AgyEndAction::Wait
+        );
+
+        let envs = sources::parse_agy(&rows[14], "7d3e4828", &route, None, &mut st);
+        let end = envs.last().expect("late retry closes the original turn");
+        assert_eq!(end.kind, "turn_completed");
+        assert_eq!(end.payload["dash"]["result"], "ok");
+        assert_eq!(end.payload["dash"]["retries"], 1);
+        assert_eq!(end.payload["dash"]["tokIn"], 322_522);
+        assert_eq!(end.payload["dash"]["tokCacheRead"], 258_425);
+    }
+
+    #[test]
+    fn trailing_agy_error_fails_only_at_silence_backstop() {
+        let rows = agy_fixture();
+        let route = agy_route();
+        let mut st = TurnState::default();
+        for row in &rows[..14] {
+            sources::parse_agy(row, "7d3e4828", &route, Some("prompt"), &mut st);
+        }
+        assert_eq!(
+            agy_end_action(
+                &st,
+                Duration::from_secs(60),
+                AGY_TURN_IDLE - Duration::from_secs(1)
+            ),
+            AgyEndAction::Wait
+        );
+        assert_eq!(
+            agy_end_action(
+                &st,
+                Duration::from_secs(60),
+                AGY_TURN_IDLE + Duration::from_secs(1)
+            ),
+            AgyEndAction::Abandon
+        );
+    }
 
     #[test]
     fn short_prefix_never_panics_on_short_or_multibyte_strings() {

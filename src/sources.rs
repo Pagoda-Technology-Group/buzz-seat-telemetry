@@ -1335,28 +1335,6 @@ mod tests {
     }
 
     #[test]
-    fn ended_run_rereads_late_final_response_before_abandoning() {
-        let rows = fixture_rows(include_str!("../tests/fixtures/agy-7d3e4828-tail.jsonl"));
-        let r = route();
-        let mut st = TurnState::default();
-        begin(&mut st, "7d3e4828:0", "2026-12-03T18:44:08Z");
-        for row in &rows[..4] {
-            parse_agy(row, "7d3e4828", &r, None, &mut st);
-        }
-        assert!(
-            st.turn.is_some(),
-            "the invalid planner/error tail stays open"
-        );
-        let envs = parse_agy(&rows[4], "7d3e4828", &r, None, &mut st);
-        let end = envs.last().expect("late final response closes the turn");
-        assert_eq!(end.kind, "turn_completed");
-        assert_eq!(end.payload["dash"]["result"], "ok");
-        assert_eq!(end.payload["dash"]["retries"], 1);
-        assert_eq!(end.payload["dash"]["tokIn"], 173_598);
-        assert_eq!(end.payload["dash"]["tokCacheRead"], 164_966);
-    }
-
-    #[test]
     fn ended_run_accepts_blank_terminal_planner_when_no_results_are_pending() {
         let rows = fixture_rows(include_str!("../tests/fixtures/agy-8198d404-tail.jsonl"));
         let r = route();
