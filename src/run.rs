@@ -35,6 +35,9 @@ const MAX_TURN_STATES: usize = 2_048;
 const TURN_STATE_IDLE_TTL: Duration = Duration::from_secs(3_600);
 /// An open agy turn with no new transcript row for this long is closed failed.
 const AGY_TURN_IDLE: Duration = Duration::from_secs(40 * 60);
+/// A conversation agy reports as no longer running gets this long for its
+/// last transcript rows to land before its open turn is closed as failed.
+const AGY_END_GRACE: Duration = Duration::from_secs(5);
 /// Maximum time shutdown waits for cursor persistence before exiting.
 const SHUTDOWN_PERSIST_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -246,6 +249,8 @@ pub struct Bridge {
     agy_seats: HashSet<String>,
     /// Route of each agy transcript's current turn; `None` = not a served seat.
     agy: HashMap<String, Option<Route>>,
+    /// When an open agy turn's conversation was first seen not RUNNING.
+    agy_idle: HashMap<String, Instant>,
     routes_at: Option<Instant>,
     undurable: bool,
     save_warned_at: Option<Instant>,
@@ -352,6 +357,7 @@ impl Bridge {
             codex: HashMap::new(),
             agy_seats: HashSet::new(),
             agy: HashMap::new(),
+            agy_idle: HashMap::new(),
             routes_at: None,
             undurable: false,
             save_warned_at: None,
@@ -850,26 +856,53 @@ impl Bridge {
                 start = end;
             }
             self.cursors.read.insert(key.clone(), start);
-            // A run killed mid-turn writes nothing more; close it once it is
-            // clearly dead (agy's own turn limit is shorter than this).
-            if let (Some((st, touched)), Some(Some(route))) =
-                (self.turns.get_mut(&key), self.agy.get(&key))
-            {
-                if st.turn.is_some() && now.duration_since(*touched) > AGY_TURN_IDLE {
-                    let ts =
-                        chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-                    if let Some(env) =
-                        sources::agy_abandon(&conv, route, st, &ts, "agy run went silent")
-                    {
-                        out.push(Item {
-                            seat: route.seat.clone(),
-                            source: key.clone(),
-                            pos: start,
-                            env,
-                        });
-                    }
-                }
+            // The transcript has no end record: a killed or crashed run just
+            // stops writing. agy's conversation_summaries.db says whether the
+            // conversation is still running; a run that is no longer RUNNING
+            // with no final response ends as failed. A SIGKILLed agy leaves
+            // RUNNING behind until the next agy start reconciles it, so a
+            // silence backstop stays.
+            let fresh = self.turns.get(&key).is_some_and(|(_, t)| *t == now);
+            let open = self
+                .turns
+                .get(&key)
+                .is_some_and(|(st, _)| st.turn.is_some());
+            if !open || fresh {
+                self.agy_idle.remove(&key);
+                continue;
             }
+            let why = match agy_run_status(&self.paths.agy_brain, &conv) {
+                Some((status, killed)) if status != "CASCADE_RUN_STATUS_RUNNING" => {
+                    let since = *self.agy_idle.entry(key.clone()).or_insert(now);
+                    (now.duration_since(since) >= AGY_END_GRACE).then_some(if killed {
+                        "agy run was killed"
+                    } else {
+                        "agy run ended without a final response"
+                    })
+                }
+                _ => {
+                    self.agy_idle.remove(&key);
+                    self.turns
+                        .get(&key)
+                        .is_some_and(|(_, t)| now.duration_since(*t) > AGY_TURN_IDLE)
+                        .then_some("agy run went silent")
+                }
+            };
+            let (Some(why), Some((st, _)), Some(Some(route))) =
+                (why, self.turns.get_mut(&key), self.agy.get(&key))
+            else {
+                continue;
+            };
+            let ts = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+            if let Some(env) = sources::agy_abandon(&conv, route, st, &ts, why) {
+                out.push(Item {
+                    seat: route.seat.clone(),
+                    source: key.clone(),
+                    pos: start,
+                    env,
+                });
+            }
+            self.agy_idle.remove(&key);
         }
     }
 
@@ -1193,6 +1226,28 @@ fn agy_user_input(full: &Path, step: Option<u64>, exact: bool) -> Option<String>
         }
     }
     found
+}
+
+/// agy's own run state for a conversation: `(status, killed)` from
+/// `<brain>/../conversation_summaries.db`, read-only. `None` when unknown.
+fn agy_run_status(brain: &Path, conv: &str) -> Option<(String, bool)> {
+    let db = match env_path("BUZZ_AGY_SUMMARIES_DB") {
+        Some(p) => p,
+        None => brain.parent()?.join("conversation_summaries.db"),
+    };
+    let uri = format!("file:{}?mode=ro", db.display());
+    let conn = rusqlite::Connection::open_with_flags(
+        uri,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+    )
+    .ok()?;
+    let _ = conn.busy_timeout(Duration::from_millis(200));
+    conn.query_row(
+        "SELECT status, killed FROM conversation_summaries WHERE conversation_id = ?1",
+        [conv],
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1).unwrap_or(false))),
+    )
+    .ok()
 }
 
 /// Goose seats whose sessions run on the gemini-cli provider (agy).

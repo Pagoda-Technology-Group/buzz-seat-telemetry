@@ -1002,4 +1002,43 @@ fn e2e_agy_transcript_replaces_the_goose_done_stub_for_gemini_cli_seats_only() {
     assert_eq!(dash["tools"], 1);
     assert_eq!(dash["workMs"], 7_000);
     assert_eq!(items[1].env.turn_id.as_deref(), Some("conv-neon:0"));
+
+    // A killed run: rows stop, agy's summaries db says it is no longer RUNNING.
+    write(
+        "conv-killed",
+        &[user(&neon_hex), planner.clone()],
+        &[user(&neon_hex), planner.clone()],
+    );
+    let sums = rusqlite::Connection::open(
+        paths
+            .agy_brain
+            .parent()
+            .unwrap()
+            .join("conversation_summaries.db"),
+    )
+    .unwrap();
+    sums.execute_batch(
+        "CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, status TEXT, killed NUMERIC);
+         INSERT INTO conversation_summaries VALUES ('conv-killed', 'CASCADE_RUN_STATUS_RUNNING', 0);",
+    )
+    .unwrap();
+    let kinds: Vec<String> = bridge.poll().into_iter().map(|i| i.env.kind).collect();
+    assert_eq!(kinds, ["turn_started", "acp_read"]);
+    // Still RUNNING: the turn stays open.
+    assert!(bridge.poll().is_empty());
+    sums.execute(
+        "UPDATE conversation_summaries SET status = 'CASCADE_RUN_STATUS_IDLE', killed = 1",
+        [],
+    )
+    .unwrap();
+    // Not RUNNING any more: closed as failed once the grace for late rows passes.
+    assert!(bridge.poll().is_empty());
+    std::thread::sleep(Duration::from_millis(5_200));
+    let items = bridge.poll();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].env.kind, "turn_error");
+    assert_eq!(items[0].env.turn_id.as_deref(), Some("conv-killed:0"));
+    assert_eq!(items[0].env.payload["dash"]["result"], "fail");
+    assert_eq!(items[0].env.payload["error"], "agy run was killed");
+    assert!(bridge.poll().is_empty());
 }

@@ -311,6 +311,8 @@ pub struct TurnState {
     pub codex_total: Option<u64>,
     /// Antigravity tool calls issued by the last planner row, awaiting results.
     pub agy_pending: VecDeque<(String, String)>,
+    /// Timestamp of the last agy row of the open turn: a dead run's end.
+    pub agy_last: Option<String>,
 }
 
 fn text_of(v: &Value) -> Option<String> {
@@ -940,9 +942,10 @@ pub fn agy_abandon(
 ) -> Option<Envelope> {
     let turn = st.turn.clone()?;
     st.agy_pending.clear();
+    let ts = st.agy_last.take().unwrap_or_else(|| ts.to_string());
     let e = end(
         "turn_error",
-        ts,
+        &ts,
         route,
         conv,
         &turn,
@@ -984,6 +987,7 @@ pub fn parse_agy(
         }
         let turn = format!("{conv}:{step}");
         begin(st, &turn, &ts);
+        st.agy_last = Some(ts.clone());
         if let Some(p) = prompt {
             st.facts.see_prompt(p);
         }
@@ -1012,6 +1016,7 @@ pub fn parse_agy(
             t
         }
     };
+    st.agy_last = Some(ts.clone());
     match kind {
         "PLANNER_RESPONSE" => {
             if let Some(m) = row["model"].as_str() {
