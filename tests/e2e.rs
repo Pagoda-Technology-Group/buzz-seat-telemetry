@@ -1102,4 +1102,36 @@ fn e2e_agy_goose_stub_is_kept_until_the_pinned_seat_has_an_attributed_transcript
     // No agy transcript attributed to Neon: her Goose turn is still published.
     let kinds: Vec<String> = bridge.poll().into_iter().map(|i| i.env.kind).collect();
     assert_eq!(kinds, ["turn_started", "turn_completed"]);
+
+    // An existing transcript whose truncated file lost the context (first
+    // turn) is still learned at startup from transcript_full.jsonl.
+    let logs = paths.agy_brain.join("conv").join(".system_generated/logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    let full = json!({"step_index": 0, "type": "USER_INPUT", "status": "DONE", "created_at": "2026-12-03T00:00:00Z",
+        "content": format!("<USER_REQUEST>\n<context>\nScope: thread\nAgent: {neon_hex}\n</context>\n</USER_REQUEST>")});
+    let mut cut = full.clone();
+    cut["content"] = json!("<USER_REQUEST>\nYou are goose");
+    std::fs::write(logs.join("transcript.jsonl"), format!("{cut}\n")).unwrap();
+    std::fs::write(logs.join("transcript_full.jsonl"), format!("{full}\n")).unwrap();
+    let mut cfg = fast_config();
+    cfg.agy_seats = vec![neon_hex.clone()];
+    let mut keys = HashMap::new();
+    keys.insert(neon_hex.clone(), neon.clone());
+    let seats = vec![make_seat(
+        "Neon",
+        "buzz.goose/goose",
+        &neon,
+        &owner,
+        "ws://127.0.0.1:9",
+    )];
+    let mut restarted = Bridge::from_parts_with_config(paths.clone(), seats, keys, cfg).unwrap();
+    restarted.prime().unwrap();
+    for (role, text) in [("user", "again"), ("assistant", "Done.")] {
+        db.execute(
+            "INSERT INTO messages (session_id, role, content_json, created_timestamp) VALUES ('gs', ?1, ?2, ?3)",
+            rusqlite::params![role, json!([{"type": "text", "text": text}]).to_string(), now],
+        )
+        .unwrap();
+    }
+    assert!(restarted.poll().is_empty(), "stub suppressed after restart");
 }

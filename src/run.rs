@@ -586,11 +586,11 @@ impl Bridge {
                 .or_insert_with(|| std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0));
         }
         // Seats that already have attributed transcripts keep their Goose
-        // stubs suppressed across restarts. The truncated file is enough: a
-        // first prompt keeps its <identity> pubkey, later ones their context.
+        // stubs suppressed across restarts. Routing is read from the
+        // untruncated transcript_full.jsonl, as in tail_agy.
         if !self.agy_seats.is_empty() {
             for p in agy_transcripts(&self.paths.agy_brain) {
-                let Ok(f) = std::fs::File::open(&p) else {
+                let Ok(f) = std::fs::File::open(p.with_file_name("transcript_full.jsonl")) else {
                     continue;
                 };
                 for line in BufReader::new(f).lines().map_while(|l| l.ok()) {
