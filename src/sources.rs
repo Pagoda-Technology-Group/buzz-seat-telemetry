@@ -957,6 +957,30 @@ pub fn agy_abandon(
     Some(e)
 }
 
+fn agy_fail_end(
+    conv: &str,
+    route: &Route,
+    st: &mut TurnState,
+    ts: &str,
+    turn: &str,
+    message: &str,
+) -> Envelope {
+    st.agy_pending.clear();
+    st.agy_last = None;
+    let e = end(
+        "turn_error",
+        ts,
+        route,
+        conv,
+        turn,
+        json!({"error": crate::frame::scrub(message)}),
+        st,
+        Some(message),
+    );
+    st.turn = None;
+    e
+}
+
 /// Parses one agy transcript row. `prompt` is the USER_INPUT text to classify
 /// (from the untruncated transcript when available). The turn id is
 /// `<conversation>:<USER_INPUT step>`, so concurrent conversations never share
@@ -1049,6 +1073,16 @@ pub fn parse_agy(
                     &turn,
                     tool_update(conv, &id, Some(&name), "pending", Some(&call["args"]), None),
                 ));
+            }
+            if calls.is_empty() && status != "DONE" {
+                // A final planner row that failed ends the turn failed.
+                let e = row["error"]
+                    .as_str()
+                    .or_else(|| row["content"].as_str())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("agy planner {status}"));
+                out.push(agy_fail_end(conv, route, st, &ts, &turn, &e));
+                return out;
             }
             if calls.is_empty() {
                 if let Some(t) = row["content"].as_str() {
@@ -1305,6 +1339,17 @@ mod tests {
         assert_eq!(ends[0].payload["dash"]["result"], "fail");
         assert_eq!(envs.last().unwrap().kind, "turn_started");
         assert_eq!(envs.last().unwrap().turn_id.as_deref(), Some("conv3:9"));
+    }
+
+    #[test]
+    fn agy_failed_final_planner_row_ends_the_turn_failed() {
+        let mut rows = agy_rows("DONE");
+        rows.truncate(1);
+        rows.push(json!({"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"ERROR","created_at":"2026-12-03T02:51:50Z","error":"RESOURCE_EXHAUSTED quota"}));
+        let envs = replay_agy(&rows, "conv-e");
+        assert_eq!(envs.last().unwrap().kind, "turn_error");
+        assert_eq!(envs.last().unwrap().payload["dash"]["result"], "fail");
+        assert_eq!(envs.last().unwrap().payload["dash"]["workMs"], 6_000);
     }
 
     #[test]

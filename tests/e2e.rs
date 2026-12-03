@@ -179,6 +179,7 @@ fn fast_config() -> BridgeConfig {
         idle_close: Duration::from_secs(60),
         heartbeat_every: Duration::from_secs(600),
         summary: None,
+        agy_seats: Vec::new(),
     }
 }
 
@@ -884,7 +885,7 @@ fn e2e_agy_transcript_replaces_the_goose_done_stub_for_gemini_cli_seats_only() {
     .unwrap();
     for (sid, seat, provider) in [
         ("gs-neon", &neon_hex, "gemini-cli"),
-        ("gs-gamma", &gamma_hex, "openai"),
+        ("gs-gamma", &gamma_hex, "gemini-cli"),
     ] {
         db.execute(
             "INSERT INTO sessions VALUES (?1, ?2)",
@@ -902,8 +903,10 @@ fn e2e_agy_transcript_replaces_the_goose_done_stub_for_gemini_cli_seats_only() {
     std::fs::create_dir_all(logs("old")).unwrap();
     std::fs::write(logs("old").join("transcript.jsonl"), "{\"step_index\":0,\"type\":\"USER_INPUT\",\"created_at\":\"2026-12-01T00:00:00Z\",\"content\":\"x\"}\n").unwrap();
 
-    let mut bridge =
-        Bridge::from_parts_with_config(paths.clone(), seats, keys, fast_config()).unwrap();
+    let mut cfg = fast_config();
+    // Only Neon is pinned; Gamma runs on gemini-cli too but never counts.
+    cfg.agy_seats = vec![neon_hex.clone()];
+    let mut bridge = Bridge::from_parts_with_config(paths.clone(), seats, keys, cfg).unwrap();
     bridge.prime().unwrap();
 
     let now = chrono::Utc::now();
@@ -1041,4 +1044,62 @@ fn e2e_agy_transcript_replaces_the_goose_done_stub_for_gemini_cli_seats_only() {
     assert_eq!(items[0].env.payload["dash"]["result"], "fail");
     assert_eq!(items[0].env.payload["error"], "agy run was killed");
     assert!(bridge.poll().is_empty());
+
+    // A final planner row with status ERROR ends the turn failed at once.
+    let failed = json!({"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "ERROR", "created_at": ts(4), "model": "gemini-4-neon-high", "error": "RESOURCE_EXHAUSTED: quota"});
+    write(
+        "conv-err",
+        &[user(&neon_hex), failed.clone()],
+        &[user(&neon_hex), failed],
+    );
+    let items = bridge.poll();
+    let kinds: Vec<&str> = items.iter().map(|i| i.env.kind.as_str()).collect();
+    assert_eq!(kinds, ["turn_started", "turn_error"]);
+    assert_eq!(items[1].env.payload["dash"]["result"], "fail");
+    assert_eq!(items[1].env.payload["dash"]["workMs"], 4_000);
+}
+
+#[test]
+fn e2e_agy_goose_stub_is_kept_until_the_pinned_seat_has_an_attributed_transcript() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = test_paths(dir.path());
+    std::fs::create_dir_all(paths.goose_db.parent().unwrap()).unwrap();
+    let owner = Keys::generate();
+    let neon = Keys::generate();
+    let neon_hex = neon.public_key().to_hex();
+    let mut keys = HashMap::new();
+    keys.insert(neon_hex.clone(), neon.clone());
+    let db = rusqlite::Connection::open(&paths.goose_db).unwrap();
+    db.execute_batch(
+        "CREATE TABLE session_tags (session_id TEXT, key TEXT, value TEXT);
+         CREATE TABLE messages (id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, content_json TEXT, created_timestamp INTEGER);",
+    )
+    .unwrap();
+    let mut cfg = fast_config();
+    cfg.agy_seats = vec![neon_hex.clone()];
+    let seats = vec![make_seat(
+        "Neon",
+        "buzz.goose/goose",
+        &neon,
+        &owner,
+        "ws://127.0.0.1:9",
+    )];
+    let mut bridge = Bridge::from_parts_with_config(paths.clone(), seats, keys, cfg).unwrap();
+    bridge.prime().unwrap();
+    db.execute(
+        "INSERT INTO session_tags VALUES ('gs', 'buzz.agent', ?1)",
+        [&neon_hex],
+    )
+    .unwrap();
+    let now = chrono::Utc::now().timestamp();
+    for (role, text) in [("user", "hi"), ("assistant", "Done.")] {
+        db.execute(
+            "INSERT INTO messages (session_id, role, content_json, created_timestamp) VALUES ('gs', ?1, ?2, ?3)",
+            rusqlite::params![role, json!([{"type": "text", "text": text}]).to_string(), now],
+        )
+        .unwrap();
+    }
+    // No agy transcript attributed to Neon: her Goose turn is still published.
+    let kinds: Vec<String> = bridge.poll().into_iter().map(|i| i.env.kind).collect();
+    assert_eq!(kinds, ["turn_started", "turn_completed"]);
 }

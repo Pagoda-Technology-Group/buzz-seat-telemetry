@@ -51,6 +51,9 @@ pub struct BridgeConfig {
     pub idle_close: Duration,
     pub heartbeat_every: Duration,
     pub summary: Option<SummaryConfig>,
+    /// Exact Goose seat pubkeys whose turns run inside the Antigravity CLI
+    /// (`BUZZ_AGY_SEATS`). Empty = no agy source; nothing else is attributed.
+    pub agy_seats: Vec<String>,
 }
 
 impl Default for BridgeConfig {
@@ -61,6 +64,7 @@ impl Default for BridgeConfig {
             idle_close: IDLE_CLOSE,
             heartbeat_every: HEARTBEAT_EVERY,
             summary: None,
+            agy_seats: Vec::new(),
         }
     }
 }
@@ -245,8 +249,11 @@ pub struct Bridge {
     turns: HashMap<String, (TurnState, Instant)>,
     claude: HashMap<String, Route>,
     codex: HashMap<String, Route>,
-    /// Goose seats whose provider is gemini-cli: their turns run inside agy.
+    /// Goose seats pinned by `BUZZ_AGY_SEATS`: their turns run inside agy.
     agy_seats: HashSet<String>,
+    /// Pinned seats with at least one attributed agy transcript; only these
+    /// lose their Goose "Done." stub turns.
+    agy_attributed: HashSet<String>,
     /// Route of each agy transcript's current turn; `None` = not a served seat.
     agy: HashMap<String, Option<Route>>,
     /// When an open agy turn's conversation was first seen not RUNNING.
@@ -278,6 +285,12 @@ impl Bridge {
         let keys = provider.load_seat_keys(&seats).await?;
         let config = BridgeConfig {
             summary: SummaryConfig::from_env().await,
+            agy_seats: std::env::var("BUZZ_AGY_SEATS")
+                .unwrap_or_default()
+                .split(',')
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect(),
             ..Default::default()
         };
         let bridge = Self::from_parts_with_config(paths, seats, keys, config)?;
@@ -335,6 +348,24 @@ impl Bridge {
             None => (Cursors::default(), true),
         };
         tracing::info!(seats = lanes.len(), first_run, "bridge ready");
+        // Fail closed: only exact 64-hex pubkeys of loaded Goose seats.
+        let agy_seats: HashSet<String> = config
+            .agy_seats
+            .iter()
+            .filter(|k| k.len() == 64 && k.bytes().all(|b| b.is_ascii_hexdigit()))
+            .filter(|k| {
+                lanes
+                    .get(*k)
+                    .is_some_and(|l: &SeatLane| l.seat.harness_kind() == Some(Harness::Goose))
+            })
+            .cloned()
+            .collect();
+        if !agy_seats.is_empty() {
+            tracing::info!(
+                seats = agy_seats.len(),
+                "antigravity transcript source enabled"
+            );
+        }
         let (tx, rx) = mpsc::unbounded_channel();
         let summary_enabled = config.summary.is_some();
         let summary = Summaries {
@@ -355,7 +386,8 @@ impl Bridge {
             turns: HashMap::new(),
             claude: HashMap::new(),
             codex: HashMap::new(),
-            agy_seats: HashSet::new(),
+            agy_seats,
+            agy_attributed: HashSet::new(),
             agy: HashMap::new(),
             agy_idle: HashMap::new(),
             routes_at: None,
@@ -553,6 +585,29 @@ impl Bridge {
                 .entry(key)
                 .or_insert_with(|| std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0));
         }
+        // Seats that already have attributed transcripts keep their Goose
+        // stubs suppressed across restarts. The truncated file is enough: a
+        // first prompt keeps its <identity> pubkey, later ones their context.
+        if !self.agy_seats.is_empty() {
+            for p in agy_transcripts(&self.paths.agy_brain) {
+                let Ok(f) = std::fs::File::open(&p) else {
+                    continue;
+                };
+                for line in BufReader::new(f).lines().map_while(|l| l.ok()) {
+                    if !line.contains("\"USER_INPUT\"") {
+                        continue;
+                    }
+                    let Ok(row) = serde_json::from_str::<Value>(&line) else {
+                        continue;
+                    };
+                    if let Some(r) = row["content"].as_str().and_then(sources::agy_user_route) {
+                        if self.agy_seats.contains(&r.seat) {
+                            self.agy_attributed.insert(r.seat);
+                        }
+                    }
+                }
+            }
+        }
         if !self.cursors.read.contains_key("goose") {
             let max = goose_max_id(&self.paths.goose_db).unwrap_or(0);
             self.cursors.read.insert("goose".into(), max);
@@ -587,19 +642,6 @@ impl Bridge {
         {
             self.claude = claude_routes(&self.paths.state_dir);
             self.codex = codex_routes(&self.paths.state_dir);
-            match gemini_cli_seats(&self.paths.goose_db) {
-                Ok(seats) => {
-                    self.agy_seats = seats
-                        .into_iter()
-                        .filter(|s| {
-                            self.lanes
-                                .get(s)
-                                .is_some_and(|l| l.seat.harness_kind() == Some(Harness::Goose))
-                        })
-                        .collect()
-                }
-                Err(e) => tracing::debug!("goose providers: {e}"),
-            }
             self.routes_at = Some(Instant::now());
         }
     }
@@ -751,7 +793,7 @@ impl Bridge {
             // agy transcripts carry this seat's turns; Goose keeps only the
             // prompt and a "Done." stub. A Goose error row still reports a run
             // that failed before agy could start.
-            if self.agy_seats.contains(&seat)
+            if self.agy_attributed.contains(&seat)
                 && !(role == "assistant" && content.contains("\"error\""))
             {
                 continue;
@@ -830,6 +872,9 @@ impl Bridge {
                         .as_deref()
                         .and_then(sources::agy_user_route)
                         .filter(|r| self.agy_seats.contains(&r.seat));
+                    if let Some(r) = &route {
+                        self.agy_attributed.insert(r.seat.clone());
+                    }
                     if user_input || route.is_some() {
                         self.agy.insert(key.clone(), route);
                     }
@@ -1260,26 +1305,6 @@ fn agy_run_status(brain: &Path, conv: &str) -> Option<(String, bool)> {
         |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1).unwrap_or(false))),
     )
     .ok()
-}
-
-/// Goose seats whose sessions run on the gemini-cli provider (agy).
-fn gemini_cli_seats(db: &Path) -> Result<HashSet<String>> {
-    let uri = format!("file:{}?mode=ro", db.display());
-    let conn = rusqlite::Connection::open_with_flags(
-        uri,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
-    )?;
-    let _ = conn.busy_timeout(Duration::from_millis(500));
-    let mut q = conn.prepare(
-        "SELECT DISTINCT t.value FROM sessions s JOIN session_tags t ON t.session_id = s.id
-         WHERE t.key = 'buzz.agent' AND s.provider_name = 'gemini-cli'",
-    )?;
-    let seats = q
-        .query_map([], |r| r.get::<_, String>(0))?
-        .flatten()
-        .map(|s| s.to_ascii_lowercase())
-        .collect();
-    Ok(seats)
 }
 
 fn goose_max_id(db: &Path) -> Result<u64> {
