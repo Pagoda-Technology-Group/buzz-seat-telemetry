@@ -108,6 +108,9 @@ fn begin(st: &mut TurnState, turn: &str, ts: &str) {
     st.names.clear();
     st.goose_final_ids.clear();
     st.goose_final_at = None;
+    st.agy_pending.clear();
+    st.agy_last_planner = false;
+    st.agy_last_error = false;
     st.facts = TurnFacts {
         started_ms: ms(ts),
         ..TurnFacts::default()
@@ -315,6 +318,10 @@ pub struct TurnState {
     pub codex_total: Option<u64>,
     /// Antigravity tool calls issued by the last planner row, awaiting results.
     pub agy_pending: VecDeque<(String, String)>,
+    /// Last recognized agy row can close a run only when it is a planner.
+    pub agy_last_planner: bool,
+    /// A trailing model error must remain a failed run.
+    pub agy_last_error: bool,
     /// Timestamp of the last agy row of the open turn: a dead run's end.
     pub agy_last: Option<String>,
     /// Goose `send`/`reply_in_subthread` tool call IDs marked `final: true`.
@@ -1006,6 +1013,35 @@ pub fn agy_abandon(
     Some(e)
 }
 
+/// Closes an ended agy run. A terminal planner with no outstanding tool
+/// results is a valid completion even when agy emits blank output.
+pub fn agy_finish(
+    conv: &str,
+    route: &Route,
+    st: &mut TurnState,
+    ts: &str,
+    why: &str,
+) -> Option<Envelope> {
+    if st.agy_last_planner && !st.agy_last_error && st.agy_pending.is_empty() {
+        let turn = st.turn.clone()?;
+        st.agy_last = None;
+        let e = end(
+            "turn_completed",
+            ts,
+            route,
+            conv,
+            &turn,
+            json!({"outcome": "completed"}),
+            st,
+            None,
+        );
+        st.turn = None;
+        Some(e)
+    } else {
+        agy_abandon(conv, route, st, ts, why)
+    }
+}
+
 /// Parses one agy transcript row. `prompt` is the USER_INPUT text to classify
 /// (from the untruncated transcript when available). The turn id is
 /// `<conversation>:<USER_INPUT step>`, so concurrent conversations never share
@@ -1078,6 +1114,8 @@ pub fn parse_agy(
         }
     };
     st.agy_last = Some(ts.clone());
+    st.agy_last_planner = kind == "PLANNER_RESPONSE";
+    st.agy_last_error = kind == "ERROR_MESSAGE";
     match kind {
         "PLANNER_RESPONSE" => {
             if let Some(m) = row["model"].as_str() {
@@ -1288,6 +1326,59 @@ mod tests {
                 parse_agy(r, conv, &route, p, &mut st)
             })
             .collect()
+    }
+
+    fn fixture_rows(text: &str) -> Vec<Value> {
+        text.lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn ended_run_accepts_blank_terminal_planner_when_no_results_are_pending() {
+        let rows = fixture_rows(include_str!("../tests/fixtures/agy-8198d404-tail.jsonl"));
+        let r = route();
+        let mut st = TurnState::default();
+        begin(&mut st, "8198d404:43", "2026-12-03T18:45:01Z");
+        for row in &rows {
+            parse_agy(row, "8198d404", &r, None, &mut st);
+        }
+        assert!(st.turn.is_some());
+        assert!(st.agy_pending.is_empty());
+        let end = agy_finish(
+            "8198d404",
+            &r,
+            &mut st,
+            "2026-12-03T18:46:00Z",
+            "agy run ended without a final response",
+        )
+        .unwrap();
+        assert_eq!(end.kind, "turn_completed");
+        assert_eq!(end.payload["dash"]["result"], "ok");
+        assert_eq!(end.payload["dash"]["tools"], 2);
+    }
+
+    #[test]
+    fn ended_run_still_fails_with_pending_results_or_trailing_error() {
+        let r = route();
+        for row in [
+            json!({"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-03T18:45:01Z","tool_calls":[{"name":"mcp_buzz_read","args":{}}]}),
+            json!({"step_index":1,"type":"ERROR_MESSAGE","status":"DONE","created_at":"2026-12-03T18:45:01Z","error":"bad output"}),
+        ] {
+            let mut st = TurnState::default();
+            begin(&mut st, "failed:0", "2026-12-03T18:45:00Z");
+            parse_agy(&row, "failed", &r, None, &mut st);
+            let end = agy_finish(
+                "failed",
+                &r,
+                &mut st,
+                "2026-12-03T18:45:02Z",
+                "agy run ended without a final response",
+            )
+            .unwrap();
+            assert_eq!(end.kind, "turn_error");
+            assert_eq!(end.payload["dash"]["result"], "fail");
+        }
     }
 
     #[test]
