@@ -597,19 +597,32 @@ impl Bridge {
         {
             self.claude = claude_routes(&self.paths.state_dir);
             self.codex = codex_routes(&self.paths.state_dir);
+            let kind = |s: &String| self.lanes.get(s).and_then(|l| l.seat.harness_kind());
+            // Native ACP seats need no Goose db; gemini-cli Goose seats come from it.
+            let mut agy: HashSet<String> = self
+                .lanes
+                .keys()
+                .filter(|s| kind(s) == Some(Harness::Antigravity))
+                .map(|s| s.to_ascii_lowercase())
+                .collect();
             match gemini_cli_seats(&self.paths.goose_db) {
-                Ok(seats) => {
-                    self.agy_seats = seats
+                Ok(seats) => agy.extend(
+                    seats
                         .into_iter()
-                        .filter(|s| {
-                            self.lanes
-                                .get(s)
-                                .is_some_and(|l| l.seat.harness_kind() == Some(Harness::Goose))
-                        })
-                        .collect()
+                        .filter(|s| kind(s) == Some(Harness::Goose)),
+                ),
+                Err(e) => {
+                    tracing::debug!("goose providers: {e}");
+                    // Keep the last known gemini-cli Goose seats.
+                    agy.extend(
+                        self.agy_seats
+                            .iter()
+                            .filter(|s| kind(s) == Some(Harness::Goose))
+                            .cloned(),
+                    );
                 }
-                Err(e) => tracing::debug!("goose providers: {e}"),
             }
+            self.agy_seats = agy;
             self.routes_at = Some(Instant::now());
         }
     }

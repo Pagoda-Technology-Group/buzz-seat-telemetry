@@ -1352,3 +1352,88 @@ fn e2e_goose_final_send_closes_turn_across_all_edge_cases() {
     assert_eq!(dash["workMs"], 9_000);
     assert!(bridge.poll().is_empty());
 }
+
+#[test]
+fn e2e_antigravity_acp_seat_reads_agy_transcripts_without_a_goose_db() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = test_paths(dir.path());
+    assert!(!paths.goose_db.exists());
+    let owner = Keys::generate();
+    let (neon, gamma) = (Keys::generate(), Keys::generate());
+    let (neon_hex, gamma_hex) = (neon.public_key().to_hex(), gamma.public_key().to_hex());
+    let seats = vec![
+        make_seat(
+            "Neon",
+            "kvncrw.antigravity-acp/antigravity-acp",
+            &neon,
+            &owner,
+            "ws://127.0.0.1:9",
+        ),
+        make_seat(
+            "Gamma",
+            "buzz.goose/goose",
+            &gamma,
+            &owner,
+            "ws://127.0.0.1:9",
+        ),
+    ];
+    let mut keys = HashMap::new();
+    keys.insert(neon_hex.clone(), neon.clone());
+    keys.insert(gamma_hex.clone(), gamma.clone());
+
+    let mut bridge =
+        Bridge::from_parts_with_config(paths.clone(), seats, keys, fast_config()).unwrap();
+    bridge.prime().unwrap();
+
+    let now = chrono::Utc::now();
+    let ts = |s: i64| {
+        (now + chrono::Duration::seconds(s)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    };
+    let ch = "22222222-2222-4222-8222-222222222222";
+    let user = |seat: &str| {
+        let prompt = format!("<context>\nScope: thread\nChannel: c (#{ch})\nThread root: {}\nAgent: {seat}\n</context>\n\n<mention>\nm\n</mention>", "d".repeat(64));
+        json!({"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE", "created_at": ts(0), "content": prompt})
+    };
+    let planner = json!({"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": ts(1), "model": "gemini-4-neon-high", "input_tokens": 10, "output_tokens": 2, "tool_calls": [{"name": "run_command", "args": {"CommandLine": "\"ls\""}}]});
+    let logs = |conv: &str| paths.agy_brain.join(conv).join(".system_generated/logs");
+    for (conv, seat) in [("conv-acp", &neon_hex), ("conv-goose", &gamma_hex)] {
+        std::fs::create_dir_all(logs(conv)).unwrap();
+        let body = format!("{}\n{}\n", user(seat), planner);
+        std::fs::write(logs(conv).join("transcript.jsonl"), &body).unwrap();
+        std::fs::write(logs(conv).join("transcript_full.jsonl"), &body).unwrap();
+    }
+
+    let items = bridge.poll();
+    let got: Vec<(String, String, String)> = items
+        .iter()
+        .map(|i| {
+            (
+                i.seat.clone(),
+                i.env.kind.clone(),
+                i.env.turn_id.clone().unwrap_or_default(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        got,
+        [
+            (neon_hex.clone(), "turn_started".into(), "conv-acp:0".into()),
+            (neon_hex.clone(), "acp_read".into(), "conv-acp:0".into()),
+        ],
+        "ACP seat is attributed; a Goose seat with no gemini-cli session is not"
+    );
+    assert_eq!(items[0].env.channel_id.as_deref(), Some(ch));
+
+    let mut f = std::fs::OpenOptions::new()
+        .append(true)
+        .open(logs("conv-acp").join("transcript.jsonl"))
+        .unwrap();
+    use std::io::Write;
+    writeln!(f, "{}", json!({"step_index": 2, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": ts(4), "content": "Listed it."})).unwrap();
+    let items = bridge.poll();
+    let kinds: Vec<&str> = items.iter().map(|i| i.env.kind.as_str()).collect();
+    assert_eq!(kinds, ["turn_completed"]);
+    assert_eq!(items[0].seat, neon_hex);
+    assert_eq!(items[0].env.payload["dash"]["tools"], 1);
+    assert_eq!(items[0].env.payload["dash"]["workMs"], 4_000);
+}
