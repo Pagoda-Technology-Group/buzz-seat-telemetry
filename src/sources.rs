@@ -5,7 +5,7 @@ use crate::dash::{self, Pending, Tokens, TurnFacts};
 use crate::frame::{tool_update, Envelope};
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
@@ -91,6 +91,8 @@ fn end(
 ) -> Envelope {
     let facts = std::mem::take(&mut st.facts);
     st.names.clear();
+    st.goose_final_ids.clear();
+    st.goose_final_at = None;
     st.prompt_open = false;
     payload["dash"] = dash::dash(&facts, ms(ts).unwrap_or(0), error, "");
     let mut e = envelope(kind, ts, route, session, turn, payload);
@@ -104,6 +106,8 @@ fn end(
 fn begin(st: &mut TurnState, turn: &str, ts: &str) {
     st.turn = Some(turn.to_string());
     st.names.clear();
+    st.goose_final_ids.clear();
+    st.goose_final_at = None;
     st.facts = TurnFacts {
         started_ms: ms(ts),
         ..TurnFacts::default()
@@ -313,6 +317,11 @@ pub struct TurnState {
     pub agy_pending: VecDeque<(String, String)>,
     /// Timestamp of the last agy row of the open turn: a dead run's end.
     pub agy_last: Option<String>,
+    /// Goose `send`/`reply_in_subthread` tool call IDs marked `final: true`.
+    pub goose_final_ids: HashSet<String>,
+    /// Timestamp of a succeeded Goose `final: true` message tool response,
+    /// awaiting either a follow-up row or the idle-grace close.
+    pub goose_final_at: Option<String>,
 }
 
 fn text_of(v: &Value) -> Option<String> {
@@ -768,6 +777,10 @@ pub fn parse_goose(
                 }
                 let output = text_of(&i["toolResult"]["value"]["content"]).map(Value::String);
                 let name = st.names.remove(id);
+                let was_final = st.goose_final_ids.remove(id);
+                if (was_final && ok) || st.goose_final_at.is_some() {
+                    st.goose_final_at = Some(ts.clone());
+                }
                 out.push(envelope(
                     "acp_read",
                     &ts,
@@ -787,6 +800,11 @@ pub fn parse_goose(
         }
         "user" if has("text") => {
             if !(st.prompt_open && st.turn.is_some()) {
+                if st.goose_final_at.is_some() {
+                    if let Some(done) = close_goose_final(session, route, st) {
+                        out.push(done);
+                    }
+                }
                 let turn = format!("{session}:{row_id}");
                 begin(st, &turn, &ts);
                 let mut e = envelope("turn_started", &ts, route, session, &turn, json!({}));
@@ -803,6 +821,7 @@ pub fn parse_goose(
             let Some(turn) = st.turn.clone() else {
                 return out;
             };
+            st.goose_final_at = None;
             if let Some(t) = text_of(content) {
                 st.facts.see_text(&t);
             }
@@ -812,6 +831,13 @@ pub fn parse_goose(
                 let name = call["name"].as_str().unwrap_or("tool");
                 st.facts.see_tool(name);
                 record_tool_name(st, id, name);
+                if !id.is_empty()
+                    && dash::is_send(name)
+                    && call["arguments"].get("final").and_then(Value::as_bool) == Some(true)
+                    && st.goose_final_ids.len() < MAX_TURN_TOOL_NAMES
+                {
+                    st.goose_final_ids.insert(id.to_string());
+                }
                 out.push(envelope(
                     "acp_read",
                     &ts,
@@ -845,6 +871,25 @@ pub fn parse_goose(
         _ => {}
     }
     out
+}
+
+/// Closes an open Goose turn whose `send`/`reply_in_subthread` with `final: true`
+/// succeeded and received no follow-up rows.
+pub fn close_goose_final(session: &str, route: &Route, st: &mut TurnState) -> Option<Envelope> {
+    let turn = st.turn.clone()?;
+    let ts = st.goose_final_at.take()?;
+    let env = end(
+        "turn_completed",
+        &ts,
+        route,
+        session,
+        &turn,
+        json!({"outcome": "completed"}),
+        st,
+        None,
+    );
+    st.turn = None;
+    Some(env)
 }
 
 // ---------------------------------------------------------------------------

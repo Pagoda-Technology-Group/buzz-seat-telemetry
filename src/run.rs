@@ -38,6 +38,10 @@ const AGY_TURN_IDLE: Duration = Duration::from_secs(40 * 60);
 /// A conversation agy reports as no longer running gets this long for its
 /// last transcript rows to land before its open turn is closed as failed.
 const AGY_END_GRACE: Duration = Duration::from_secs(5);
+/// After a Goose `send`/`reply_in_subthread` with `final: true` succeeds, wait
+/// this long for any follow-up rows (readback, memory writes) before closing
+/// the turn as `turn_completed`.
+const GOOSE_FINAL_GRACE: Duration = Duration::from_secs(20);
 /// Maximum time shutdown waits for cursor persistence before exiting.
 const SHUTDOWN_PERSIST_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -50,6 +54,7 @@ pub struct BridgeConfig {
     pub backoff: Duration,
     pub idle_close: Duration,
     pub heartbeat_every: Duration,
+    pub goose_final_grace: Duration,
     pub summary: Option<SummaryConfig>,
 }
 
@@ -60,6 +65,7 @@ impl Default for BridgeConfig {
             backoff: BACKOFF,
             idle_close: IDLE_CLOSE,
             heartbeat_every: HEARTBEAT_EVERY,
+            goose_final_grace: GOOSE_FINAL_GRACE,
             summary: None,
         }
     }
@@ -251,6 +257,9 @@ pub struct Bridge {
     agy: HashMap<String, Option<Route>>,
     /// When an open agy turn's conversation was first seen not RUNNING.
     agy_idle: HashMap<String, Instant>,
+    /// Open Goose sessions whose `final: true` send succeeded and are waiting
+    /// out `goose_final_grace` before closing as `turn_completed`.
+    goose_final: HashMap<String, (Route, Instant)>,
     routes_at: Option<Instant>,
     undurable: bool,
     save_warned_at: Option<Instant>,
@@ -358,6 +367,7 @@ impl Bridge {
             agy_seats: HashSet::new(),
             agy: HashMap::new(),
             agy_idle: HashMap::new(),
+            goose_final: HashMap::new(),
             routes_at: None,
             undurable: false,
             save_warned_at: None,
@@ -635,6 +645,7 @@ impl Bridge {
         if let Err(e) = self.tail_goose(&mut out) {
             tracing::debug!("goose read: {e}");
         }
+        self.flush_goose_finals(&mut out);
         out
     }
 
@@ -782,9 +793,43 @@ impl Bridge {
                     env,
                 });
             }
+            if st.turn.is_some() && st.goose_final_at.is_some() {
+                self.goose_final.insert(sid, (route, now));
+            } else {
+                self.goose_final.remove(&sid);
+            }
         }
         self.cursors.read.insert("goose".into(), last);
         Ok(())
+    }
+
+    fn flush_goose_finals(&mut self, out: &mut Vec<Item>) {
+        let now = Instant::now();
+        let ready: Vec<String> = self
+            .goose_final
+            .iter()
+            .filter(|(_, (_, since))| now.duration_since(*since) >= self.config.goose_final_grace)
+            .map(|(sid, _)| sid.clone())
+            .collect();
+        let pos = *self.cursors.read.get("goose").unwrap_or(&0);
+        for sid in ready {
+            let Some((route, _)) = self.goose_final.remove(&sid) else {
+                continue;
+            };
+            let key = format!("goose:{sid}");
+            let Some((st, touched)) = self.turns.get_mut(&key) else {
+                continue;
+            };
+            if let Some(env) = sources::close_goose_final(&sid, &route, st) {
+                *touched = now;
+                out.push(Item {
+                    seat: route.seat.clone(),
+                    source: "goose".into(),
+                    pos,
+                    env,
+                });
+            }
+        }
     }
 
     /// Tails Antigravity CLI transcripts for gemini-cli Goose seats.

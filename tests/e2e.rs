@@ -178,6 +178,7 @@ fn fast_config() -> BridgeConfig {
         backoff: Duration::from_millis(80),
         idle_close: Duration::from_secs(60),
         heartbeat_every: Duration::from_secs(600),
+        goose_final_grace: Duration::from_millis(250),
         summary: None,
     }
 }
@@ -1041,4 +1042,256 @@ fn e2e_agy_transcript_replaces_the_goose_done_stub_for_gemini_cli_seats_only() {
     assert_eq!(items[0].env.payload["dash"]["result"], "fail");
     assert_eq!(items[0].env.payload["error"], "agy run was killed");
     assert!(bridge.poll().is_empty());
+}
+
+#[test]
+fn e2e_goose_final_send_closes_turn_across_all_edge_cases() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = test_paths(dir.path());
+    std::fs::create_dir_all(paths.goose_db.parent().unwrap()).unwrap();
+    let owner = Keys::generate();
+    let glm = Keys::generate();
+    let glm_hex = glm.public_key().to_hex();
+    let seats = vec![make_seat(
+        "GLM",
+        "buzz.goose/goose",
+        &glm,
+        &owner,
+        "ws://127.0.0.1:9",
+    )];
+    let mut keys = HashMap::new();
+    keys.insert(glm_hex.clone(), glm.clone());
+
+    let db = rusqlite::Connection::open(&paths.goose_db).unwrap();
+    db.execute_batch(
+        "CREATE TABLE sessions (id TEXT, provider_name TEXT);
+         CREATE TABLE session_tags (session_id TEXT, key TEXT, value TEXT);
+         CREATE TABLE messages (id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, content_json TEXT, created_timestamp INTEGER);",
+    )
+    .unwrap();
+    let ch = "8e437856-2a70-4d55-aa91-5baef8f295b1";
+    let root = "4".repeat(64);
+    for sid in [
+        "s-final-eof",
+        "s-final-continues",
+        "s-final-failed",
+        "s-final-next-user",
+        "s-nonfinal",
+    ] {
+        db.execute(
+            "INSERT INTO sessions VALUES (?1, 'openai')",
+            rusqlite::params![sid],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO session_tags VALUES (?1, 'buzz.agent', ?2)",
+            rusqlite::params![sid, &glm_hex],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO session_tags VALUES (?1, 'buzz.conversation', ?2)",
+            rusqlite::params![sid, format!("{ch}/{root}")],
+        )
+        .unwrap();
+    }
+
+    let mut bridge =
+        Bridge::from_parts_with_config(paths.clone(), seats, keys, fast_config()).unwrap();
+    bridge.prime().unwrap();
+
+    let insert = |sid: &str, role: &str, ts: i64, body: Value| {
+        db.execute(
+            "INSERT INTO messages (session_id, role, content_json, created_timestamp) VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![sid, role, body.to_string(), ts],
+        )
+        .unwrap();
+    };
+    let prompt = format!(
+        "<context>\nScope: thread\nSession scope: thread\nChannel: local-operations (#{ch})\nThread root: {root}\nAgent: {glm_hex}\n</context>\n<mention>\nhi\n</mention>"
+    );
+    let send_req = |id: &str, tool: &str, final_val: Option<bool>| {
+        let mut args = json!({"audience": "agents", "text": "GLM_GREEN_OK"});
+        if let Some(f) = final_val {
+            args["final"] = json!(f);
+        }
+        json!([{"type": "toolRequest", "id": id, "toolCall": {"status": "success", "value": {"name": tool, "arguments": args}}}])
+    };
+    let tool_ok = |id: &str| json!([{"type": "toolResponse", "id": id, "toolResult": {"status": "success", "value": {"content": [{"type": "text", "text": "sent deadbeef"}]}}}]);
+    let tool_err = |id: &str| json!([{"type": "toolResponse", "id": id, "toolResult": {"status": "success", "value": {"isError": true, "content": [{"type": "text", "text": "Give text or path."}]}}}]);
+
+    // 1. Exact GLM shape: buzz__send(final: true) succeeds, Buzz cancels follow-up, no trailing assistant row.
+    let t0 = 1_796_268_073_i64;
+    insert(
+        "s-final-eof",
+        "user",
+        t0,
+        json!([{"type": "text", "text": &prompt}]),
+    );
+    insert(
+        "s-final-eof",
+        "user",
+        t0 + 1,
+        json!([{"type": "text", "text": "<turn-context>now</turn-context>"}]),
+    );
+    insert(
+        "s-final-eof",
+        "assistant",
+        t0 + 52,
+        send_req("c1", "buzz__send", Some(true)),
+    );
+    insert("s-final-eof", "user", t0 + 52, json!([]));
+    insert("s-final-eof", "user", t0 + 52, tool_ok("c1"));
+
+    let items = bridge.poll();
+    let kinds: Vec<&str> = items.iter().map(|i| i.env.kind.as_str()).collect();
+    assert_eq!(kinds, ["turn_started", "acp_read", "acp_read"]);
+    // Still inside grace: must not close early.
+    assert!(bridge.poll().is_empty());
+    std::thread::sleep(Duration::from_millis(300));
+    let items = bridge.poll();
+    assert_eq!(items.len(), 1, "expected turn_completed after grace");
+    assert_eq!(items[0].env.kind, "turn_completed");
+    assert_eq!(items[0].env.turn_id.as_deref(), Some("s-final-eof:1"));
+    assert_eq!(items[0].env.timestamp, "2026-12-03T03:22:05.000Z");
+    let dash = &items[0].env.payload["dash"];
+    assert_eq!(dash["result"], "ok");
+    assert_eq!(dash["posts"], 1);
+    assert_eq!(dash["tools"], 1);
+    assert_eq!(dash["workMs"], 52_000);
+    // Emitted once only.
+    assert!(bridge.poll().is_empty());
+
+    // 2. Grok shape: buzz__send(final: true) succeeds, then assistant keeps working before grace expires.
+    let t1 = 1_796_268_200_i64;
+    insert(
+        "s-final-continues",
+        "user",
+        t1,
+        json!([{"type": "text", "text": &prompt}]),
+    );
+    insert(
+        "s-final-continues",
+        "assistant",
+        t1 + 5,
+        send_req("c2", "buzz__send", Some(true)),
+    );
+    insert("s-final-continues", "user", t1 + 5, tool_ok("c2"));
+    let items = bridge.poll();
+    let turn_id = items[0].env.turn_id.clone().unwrap();
+    assert_eq!(items.len(), 3);
+    // Before grace expires, agent does readback + writes closing assistant text.
+    insert(
+        "s-final-continues",
+        "assistant",
+        t1 + 7,
+        json!([{"type": "toolRequest", "id": "c2b", "toolCall": {"status": "success", "value": {"name": "buzz__read", "arguments": {}}}}]),
+    );
+    insert("s-final-continues", "user", t1 + 8, tool_ok("c2b"));
+    insert(
+        "s-final-continues",
+        "assistant",
+        t1 + 10,
+        json!([{"type": "text", "text": "Verified."}]),
+    );
+    let items = bridge.poll();
+    let kinds: Vec<&str> = items.iter().map(|i| i.env.kind.as_str()).collect();
+    assert_eq!(kinds, ["acp_read", "acp_read", "turn_completed"]);
+    assert!(items
+        .iter()
+        .all(|i| i.env.turn_id.as_deref() == Some(turn_id.as_str())));
+    assert_eq!(items[2].env.payload["dash"]["tools"], 2);
+    assert_eq!(items[2].env.payload["dash"]["posts"], 1);
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        bridge.poll().is_empty(),
+        "must not emit a second turn_completed"
+    );
+
+    // 3. Failed send(final: true) must NOT close the turn; retry closes the same turn.
+    let t2 = 1_796_268_300_i64;
+    insert(
+        "s-final-failed",
+        "user",
+        t2,
+        json!([{"type": "text", "text": &prompt}]),
+    );
+    insert(
+        "s-final-failed",
+        "assistant",
+        t2 + 2,
+        send_req("c3a", "buzz__send", Some(true)),
+    );
+    insert("s-final-failed", "user", t2 + 2, tool_err("c3a"));
+    let items = bridge.poll();
+    let failed_turn = items[0].env.turn_id.clone().unwrap();
+    assert_eq!(items.len(), 3);
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(bridge.poll().is_empty(), "failed final send must stay open");
+    insert(
+        "s-final-failed",
+        "assistant",
+        t2 + 6,
+        send_req("c3b", "buzz__send", Some(true)),
+    );
+    insert("s-final-failed", "user", t2 + 6, tool_ok("c3b"));
+    assert_eq!(bridge.poll().len(), 2);
+    std::thread::sleep(Duration::from_millis(300));
+    let items = bridge.poll();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].env.kind, "turn_completed");
+    assert_eq!(items[0].env.turn_id.as_deref(), Some(failed_turn.as_str()));
+    assert_eq!(items[0].env.payload["dash"]["result"], "ok");
+
+    // 4. Next user prompt arrives before grace expires (also covers reply_in_subthread).
+    let t3 = 1_796_268_400_i64;
+    insert(
+        "s-final-next-user",
+        "user",
+        t3,
+        json!([{"type": "text", "text": &prompt}]),
+    );
+    insert(
+        "s-final-next-user",
+        "assistant",
+        t3 + 4,
+        send_req("c4", "buzz__reply_in_subthread", Some(true)),
+    );
+    insert("s-final-next-user", "user", t3 + 4, tool_ok("c4"));
+    let items = bridge.poll();
+    let turn1 = items[0].env.turn_id.clone().unwrap();
+    assert_eq!(items.len(), 3);
+    insert(
+        "s-final-next-user",
+        "user",
+        t3 + 5,
+        json!([{"type": "text", "text": &prompt}]),
+    );
+    let items = bridge.poll();
+    let kinds: Vec<&str> = items.iter().map(|i| i.env.kind.as_str()).collect();
+    assert_eq!(kinds, ["turn_completed", "turn_started"]);
+    assert_eq!(items[0].env.turn_id.as_deref(), Some(turn1.as_str()));
+    assert_eq!(items[0].env.payload["dash"]["posts"], 1);
+    assert_ne!(items[1].env.turn_id.as_deref(), Some(turn1.as_str()));
+
+    // 5. Non-final send(final: false) must NOT auto-close after grace.
+    let t4 = 1_796_268_500_i64;
+    insert(
+        "s-nonfinal",
+        "user",
+        t4,
+        json!([{"type": "text", "text": &prompt}]),
+    );
+    insert(
+        "s-nonfinal",
+        "assistant",
+        t4 + 3,
+        send_req("c5", "buzz__send", Some(false)),
+    );
+    insert("s-nonfinal", "user", t4 + 3, tool_ok("c5"));
+    assert_eq!(bridge.poll().len(), 3);
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        bridge.poll().is_empty(),
+        "non-final send must not close turn"
+    );
 }
