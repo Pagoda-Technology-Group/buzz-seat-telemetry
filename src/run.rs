@@ -929,10 +929,15 @@ impl Bridge {
                 self.agy_idle.remove(&key);
                 continue;
             }
-            let why = match agy_run_status(&self.paths.agy_brain, &conv) {
+            let ended_status = agy_run_status(&self.paths.agy_brain, &conv);
+            let why = match ended_status.as_ref() {
                 Some((status, killed)) if status != "CASCADE_RUN_STATUS_RUNNING" => {
-                    let since = *self.agy_idle.entry(key.clone()).or_insert(now);
-                    (now.duration_since(since) >= AGY_END_GRACE).then_some(if killed {
+                    let quiet = std::fs::metadata(&p)
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|written| written.elapsed().ok())
+                        .is_some_and(|elapsed| elapsed >= AGY_END_GRACE);
+                    quiet.then_some(if *killed {
                         "agy run was killed"
                     } else {
                         "agy run ended without a final response"
@@ -964,7 +969,14 @@ impl Bridge {
                 .map(|t| t.with_timezone(&chrono::Utc));
             let ended = written.max(last).unwrap_or_else(chrono::Utc::now);
             let ts = ended.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-            if let Some(env) = sources::agy_abandon(&conv, route, st, &ts, why) {
+            let ended_cleanly = ended_status
+                .is_some_and(|(status, killed)| status != "CASCADE_RUN_STATUS_RUNNING" && !killed);
+            let env = if ended_cleanly {
+                sources::agy_finish(&conv, route, st, &ts, why)
+            } else {
+                sources::agy_abandon(&conv, route, st, &ts, why)
+            };
+            if let Some(env) = env {
                 out.push(Item {
                     seat: route.seat.clone(),
                     source: key.clone(),
