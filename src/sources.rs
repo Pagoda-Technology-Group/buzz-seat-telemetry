@@ -1050,9 +1050,14 @@ pub fn parse_agy(
     if !matches!(kind, "PLANNER_RESPONSE" | "GENERIC" | "ERROR_MESSAGE") {
         return out;
     }
-    // Agy can append an ERROR_MESSAGE after its final response. It belongs to
-    // that completed run and must not create a zero-tool adopted turn.
-    if kind == "ERROR_MESSAGE" && st.turn.is_none() {
+    // Mid-run pickup is safe only when a planner row has tool calls that can
+    // establish an active turn. Final/error rows without a USER_INPUT must not
+    // create standalone zero-tool turns.
+    let adoptable = kind == "PLANNER_RESPONSE"
+        && row["tool_calls"]
+            .as_array()
+            .is_some_and(|calls| !calls.is_empty());
+    if st.turn.is_none() && !adoptable {
         return out;
     }
     let turn = match st.turn.clone() {
@@ -1105,21 +1110,21 @@ pub fn parse_agy(
                 ));
             }
             if calls.is_empty() {
-                if let Some(t) = row["content"].as_str() {
+                if let Some(t) = row["content"].as_str().filter(|t| !t.trim().is_empty()) {
                     st.facts.see_text(t);
+                    st.agy_pending.clear();
+                    out.push(end(
+                        "turn_completed",
+                        &ts,
+                        route,
+                        conv,
+                        &turn,
+                        json!({"outcome": "completed"}),
+                        st,
+                        None,
+                    ));
+                    st.turn = None;
                 }
-                st.agy_pending.clear();
-                out.push(end(
-                    "turn_completed",
-                    &ts,
-                    route,
-                    conv,
-                    &turn,
-                    json!({"outcome": "completed"}),
-                    st,
-                    None,
-                ));
-                st.turn = None;
             }
         }
         "GENERIC" => {
@@ -1359,20 +1364,34 @@ mod tests {
     #[test]
     fn trailing_agy_error_does_not_open_a_second_turn() {
         let mut rows = agy_rows("DONE");
-        let trailing_error = rows.remove(4);
-        let completed = replay_agy(&rows, "conv-error-tail");
-        assert_eq!(completed.last().unwrap().kind, "turn_completed");
+        rows.truncate(4);
+        // Exact tail from Neon ACP Test conversation f2395123. Agy first emits
+        // an invalid empty response, records the model error, then retries with
+        // the final text. All three rows belong to the USER_INPUT at step 0.
+        rows.extend([
+            json!({"step_index":7,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-03T15:14:05Z","model":"gemini-4-neon-high","input_tokens":2942,"output_tokens":18,"cache_read_tokens":41785,"tool_calls":null,"content":null}),
+            json!({"step_index":8,"type":"ERROR_MESSAGE","status":"DONE","created_at":"2026-12-03T15:14:10Z","content":"Error: model output error: model output must contain either output text or tool calls, these cannot both be empty, please try again","error":"model output error: model output must contain either output text or tool calls, these cannot both be empty, please try again"}),
+            json!({"step_index":9,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-03T15:14:10Z","model":"gemini-4-neon-high","input_tokens":2106,"output_tokens":225,"cache_read_tokens":42678,"tool_calls":null,"content":"Sent reply (`4b6de87206bc65e70dbf3d83978b87db40ba96872cb6e5ed42d25c636b9a444c`)."}),
+        ]);
 
-        let prompt = agy_prompt();
-        let route = agy_user_route(&prompt).unwrap();
-        let mut st = TurnState::default();
-        for row in &rows {
-            let p = (row["type"] == "USER_INPUT").then_some(prompt.as_str());
-            let _ = parse_agy(row, "conv-error-tail", &route, p, &mut st);
-        }
-        let after = parse_agy(&trailing_error, "conv-error-tail", &route, None, &mut st);
-        assert!(after.is_empty());
-        assert!(st.turn.is_none());
+        let envs = replay_agy(&rows, "conv-error-tail");
+        let completed: Vec<_> = envs.iter().filter(|e| e.kind == "turn_completed").collect();
+        assert_eq!(completed.len(), 1);
+        assert_eq!(completed[0].turn_id.as_deref(), Some("conv-error-tail:0"));
+        assert_eq!(completed[0].payload["dash"]["retries"], 1);
+        assert_eq!(completed[0].payload["dash"]["tools"], 2);
+
+        let route = agy_user_route(&agy_prompt()).unwrap();
+        let mut fresh = TurnState::default();
+        let orphan = parse_agy(
+            rows.last().unwrap(),
+            "conv-error-tail",
+            &route,
+            None,
+            &mut fresh,
+        );
+        assert!(orphan.is_empty());
+        assert!(fresh.turn.is_none());
     }
 
     #[test]
