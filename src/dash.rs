@@ -217,9 +217,18 @@ impl TurnFacts {
     }
 }
 
-/// Recognizes Buzz's `send` tool across Claude, Goose, and Codex harnesses.
+/// Recognizes Buzz's message-posting tools (`send` and `reply_in_subthread`)
+/// across Claude, Goose, and Codex harnesses.
 pub fn is_send(name: &str) -> bool {
-    name == "send" || name == "mcp__buzz__send" || name == "buzz__send"
+    matches!(
+        name,
+        "send"
+            | "mcp__buzz__send"
+            | "buzz__send"
+            | "reply_in_subthread"
+            | "mcp__buzz__reply_in_subthread"
+            | "buzz__reply_in_subthread"
+    )
 }
 
 fn section<'a>(text: &'a str, tag: &str) -> Option<&'a str> {
