@@ -223,6 +223,7 @@ pub fn is_send(name: &str) -> bool {
     matches!(
         name,
         "send"
+            | "mcp_buzz_send"
             | "mcp__buzz__send"
             | "buzz__send"
             | "reply_in_subthread"

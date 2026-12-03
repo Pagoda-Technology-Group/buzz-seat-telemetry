@@ -1050,6 +1050,11 @@ pub fn parse_agy(
     if !matches!(kind, "PLANNER_RESPONSE" | "GENERIC" | "ERROR_MESSAGE") {
         return out;
     }
+    // Agy can append an ERROR_MESSAGE after its final response. It belongs to
+    // that completed run and must not create a zero-tool adopted turn.
+    if kind == "ERROR_MESSAGE" && st.turn.is_none() {
+        return out;
+    }
     let turn = match st.turn.clone() {
         Some(t) => t,
         None => {
@@ -1334,6 +1339,40 @@ mod tests {
             .unwrap()
             .input
             .contains("Posted the fleet report."));
+    }
+
+    #[test]
+    fn agy_acp_mcp_buzz_send_tool_counts_as_a_post() {
+        let mut rows = agy_rows("DONE");
+        rows[1]["tool_calls"] = json!([{
+            "name": "mcp_buzz_send",
+            "args": {"text": "hi"}
+        }]);
+        rows.remove(3);
+
+        let envs = replay_agy(&rows, "conv-post");
+        let dash = &envs.last().unwrap().payload["dash"];
+        assert_eq!(dash["tools"], 1);
+        assert_eq!(dash["posts"], 1);
+    }
+
+    #[test]
+    fn trailing_agy_error_does_not_open_a_second_turn() {
+        let mut rows = agy_rows("DONE");
+        let trailing_error = rows.remove(4);
+        let completed = replay_agy(&rows, "conv-error-tail");
+        assert_eq!(completed.last().unwrap().kind, "turn_completed");
+
+        let prompt = agy_prompt();
+        let route = agy_user_route(&prompt).unwrap();
+        let mut st = TurnState::default();
+        for row in &rows {
+            let p = (row["type"] == "USER_INPUT").then_some(prompt.as_str());
+            let _ = parse_agy(row, "conv-error-tail", &route, p, &mut st);
+        }
+        let after = parse_agy(&trailing_error, "conv-error-tail", &route, None, &mut st);
+        assert!(after.is_empty());
+        assert!(st.turn.is_none());
     }
 
     #[test]
