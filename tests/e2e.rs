@@ -166,6 +166,7 @@ fn test_paths(root: &Path) -> Paths {
         claude_projects: root.join("claude-projects"),
         codex_sessions: root.join("codex-sessions"),
         goose_db: root.join("goose/sessions.db"),
+        agy_brain: root.join("agy/brain"),
         cursors: root.join("telemetry-state/cursors.json"),
         summaries: root.join("telemetry-state/summaries.json"),
     }
@@ -845,4 +846,199 @@ fn e2e_cli_binary_help_and_dry_run_do_not_panic() {
         "dry-run failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+#[test]
+fn e2e_agy_transcript_replaces_the_goose_done_stub_for_gemini_cli_seats_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = test_paths(dir.path());
+    std::fs::create_dir_all(paths.goose_db.parent().unwrap()).unwrap();
+    let owner = Keys::generate();
+    let (neon, gamma) = (Keys::generate(), Keys::generate());
+    let (neon_hex, gamma_hex) = (neon.public_key().to_hex(), gamma.public_key().to_hex());
+    let seats = vec![
+        make_seat(
+            "Neon",
+            "buzz.goose/goose",
+            &neon,
+            &owner,
+            "ws://127.0.0.1:9",
+        ),
+        make_seat(
+            "Gamma",
+            "buzz.goose/goose",
+            &gamma,
+            &owner,
+            "ws://127.0.0.1:9",
+        ),
+    ];
+    let mut keys = HashMap::new();
+    keys.insert(neon_hex.clone(), neon.clone());
+    keys.insert(gamma_hex.clone(), gamma.clone());
+    let db = rusqlite::Connection::open(&paths.goose_db).unwrap();
+    db.execute_batch(
+        "CREATE TABLE sessions (id TEXT, provider_name TEXT);
+         CREATE TABLE session_tags (session_id TEXT, key TEXT, value TEXT);
+         CREATE TABLE messages (id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, content_json TEXT, created_timestamp INTEGER);",
+    )
+    .unwrap();
+    for (sid, seat, provider) in [
+        ("gs-neon", &neon_hex, "gemini-cli"),
+        ("gs-gamma", &gamma_hex, "openai"),
+    ] {
+        db.execute(
+            "INSERT INTO sessions VALUES (?1, ?2)",
+            rusqlite::params![sid, provider],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO session_tags VALUES (?1, 'buzz.agent', ?2)",
+            rusqlite::params![sid, seat],
+        )
+        .unwrap();
+    }
+    // An older conversation exists before start: it is not replayed.
+    let logs = |conv: &str| paths.agy_brain.join(conv).join(".system_generated/logs");
+    std::fs::create_dir_all(logs("old")).unwrap();
+    std::fs::write(logs("old").join("transcript.jsonl"), "{\"step_index\":0,\"type\":\"USER_INPUT\",\"created_at\":\"2026-12-01T00:00:00Z\",\"content\":\"x\"}\n").unwrap();
+
+    let mut bridge =
+        Bridge::from_parts_with_config(paths.clone(), seats, keys, fast_config()).unwrap();
+    bridge.prime().unwrap();
+
+    let now = chrono::Utc::now();
+    let ts = |s: i64| {
+        (now + chrono::Duration::seconds(s)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    };
+    let ch = "11111111-1111-4111-8111-111111111111";
+    let prompt = |seat: &str| {
+        format!("<USER_REQUEST>\n<context>\nScope: thread\nChannel: c (#{ch})\nThread root: {}\nAgent: {seat}\n</context>\n\n<mention>\nm\n</mention>\n</USER_REQUEST>", "c".repeat(64))
+    };
+    let user = |seat: &str| json!({"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE", "created_at": ts(0), "content": prompt(seat), "truncated_fields": ["content"]});
+    let planner = json!({"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": ts(1), "model": "gemini-4-neon-high", "input_tokens": 10, "output_tokens": 2, "tool_calls": [{"name": "run_command", "args": {"CommandLine": "\"ls\""}}]});
+    let write = |conv: &str, rows: &[Value], full_rows: &[Value]| {
+        std::fs::create_dir_all(logs(conv)).unwrap();
+        let body = |rs: &[Value]| rs.iter().map(|r| format!("{r}\n")).collect::<String>();
+        std::fs::write(logs(conv).join("transcript.jsonl"), body(rows)).unwrap();
+        std::fs::write(logs(conv).join("transcript_full.jsonl"), body(full_rows)).unwrap();
+    };
+    // transcript.jsonl has the context cut; transcript_full.jsonl has it whole.
+    let mut cut = user(&neon_hex);
+    cut["content"] = json!("<USER_REQUEST>\nYou are goose");
+    write(
+        "conv-neon",
+        &[cut, planner.clone()],
+        &[user(&neon_hex), planner.clone()],
+    );
+    // Antigravity conversations of other seats or of nobody are never attributed.
+    write(
+        "conv-gamma",
+        &[user(&gamma_hex), planner.clone()],
+        &[user(&gamma_hex), planner.clone()],
+    );
+    write(
+        "conv-none",
+        &[
+            json!({"step_index": 0, "type": "USER_INPUT", "created_at": ts(0), "content": "ls please"}),
+            planner.clone(),
+        ],
+        &[],
+    );
+
+    for (sid, text) in [("gs-neon", "hi"), ("gs-gamma", "hi")] {
+        for (role, body) in [("user", text), ("assistant", "Done.")] {
+            db.execute(
+                "INSERT INTO messages (session_id, role, content_json, created_timestamp) VALUES (?1, ?2, ?3, ?4)",
+                rusqlite::params![sid, role, json!([{"type": "text", "text": body}]).to_string(), now.timestamp()],
+            )
+            .unwrap();
+        }
+    }
+
+    let items = bridge.poll();
+    let of = |seat: &str| -> Vec<(String, String)> {
+        items
+            .iter()
+            .filter(|i| i.seat == seat)
+            .map(|i| {
+                (
+                    i.env.kind.clone(),
+                    i.env.turn_id.clone().unwrap_or_default(),
+                )
+            })
+            .collect()
+    };
+    let neon_items = of(&neon_hex);
+    assert_eq!(
+        neon_items,
+        [
+            ("turn_started".to_string(), "conv-neon:0".to_string()),
+            ("acp_read".to_string(), "conv-neon:0".to_string())
+        ],
+        "Neon: agy turn only, no Goose stub"
+    );
+    let neon_start = items.iter().find(|i| i.seat == neon_hex).unwrap();
+    assert_eq!(neon_start.env.channel_id.as_deref(), Some(ch));
+    let gamma_kinds: Vec<String> = of(&gamma_hex).into_iter().map(|(k, _)| k).collect();
+    assert_eq!(
+        gamma_kinds,
+        ["turn_started", "turn_completed"],
+        "Gamma keeps its Goose turn"
+    );
+    assert_eq!(items.len(), 4);
+
+    // The run finishes: same turn closes with real tools and work time.
+    let mut f = std::fs::OpenOptions::new()
+        .append(true)
+        .open(logs("conv-neon").join("transcript.jsonl"))
+        .unwrap();
+    use std::io::Write;
+    writeln!(f, "{}", json!({"step_index": 2, "source": "MODEL", "type": "GENERIC", "status": "DONE", "created_at": ts(3), "content": "a b"})).unwrap();
+    writeln!(f, "{}", json!({"step_index": 3, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": ts(7), "content": "Listed it."})).unwrap();
+    let items = bridge.poll();
+    let kinds: Vec<&str> = items.iter().map(|i| i.env.kind.as_str()).collect();
+    assert_eq!(kinds, ["acp_read", "turn_completed"]);
+    let dash = &items[1].env.payload["dash"];
+    assert_eq!(dash["tools"], 1);
+    assert_eq!(dash["workMs"], 7_000);
+    assert_eq!(items[1].env.turn_id.as_deref(), Some("conv-neon:0"));
+
+    // A killed run: rows stop, agy's summaries db says it is no longer RUNNING.
+    write(
+        "conv-killed",
+        &[user(&neon_hex), planner.clone()],
+        &[user(&neon_hex), planner.clone()],
+    );
+    let sums = rusqlite::Connection::open(
+        paths
+            .agy_brain
+            .parent()
+            .unwrap()
+            .join("conversation_summaries.db"),
+    )
+    .unwrap();
+    sums.execute_batch(
+        "CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, status TEXT, killed NUMERIC);
+         INSERT INTO conversation_summaries VALUES ('conv-killed', 'CASCADE_RUN_STATUS_RUNNING', 0);",
+    )
+    .unwrap();
+    let kinds: Vec<String> = bridge.poll().into_iter().map(|i| i.env.kind).collect();
+    assert_eq!(kinds, ["turn_started", "acp_read"]);
+    // Still RUNNING: the turn stays open.
+    assert!(bridge.poll().is_empty());
+    sums.execute(
+        "UPDATE conversation_summaries SET status = 'CASCADE_RUN_STATUS_IDLE', killed = 1",
+        [],
+    )
+    .unwrap();
+    // Not RUNNING any more: closed as failed once the grace for late rows passes.
+    assert!(bridge.poll().is_empty());
+    std::thread::sleep(Duration::from_millis(5_200));
+    let items = bridge.poll();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].env.kind, "turn_error");
+    assert_eq!(items[0].env.turn_id.as_deref(), Some("conv-killed:0"));
+    assert_eq!(items[0].env.payload["dash"]["result"], "fail");
+    assert_eq!(items[0].env.payload["error"], "agy run was killed");
+    assert!(bridge.poll().is_empty());
 }
