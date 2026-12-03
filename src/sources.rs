@@ -942,10 +942,10 @@ pub fn agy_abandon(
 ) -> Option<Envelope> {
     let turn = st.turn.clone()?;
     st.agy_pending.clear();
-    let ts = st.agy_last.take().unwrap_or_else(|| ts.to_string());
+    st.agy_last = None;
     let e = end(
         "turn_error",
-        &ts,
+        ts,
         route,
         conv,
         &turn,
@@ -976,11 +976,13 @@ pub fn parse_agy(
     let kind = row["type"].as_str().unwrap_or_default();
     let status = row["status"].as_str().unwrap_or_default();
     if kind == "USER_INPUT" {
+        // The previous run died silently: it ended at its last row.
+        let ended = st.agy_last.clone().unwrap_or_else(|| ts.clone());
         if let Some(e) = agy_abandon(
             conv,
             route,
             st,
-            &ts,
+            &ended,
             "agy run ended without a final response",
         ) {
             out.push(e);

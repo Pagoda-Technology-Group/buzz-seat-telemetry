@@ -893,7 +893,19 @@ impl Bridge {
             else {
                 continue;
             };
-            let ts = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+            // A dead run ended at its last write: the transcript's mtime, or
+            // its last row's start if that is somehow later.
+            let written = std::fs::metadata(&p)
+                .and_then(|m| m.modified())
+                .ok()
+                .map(chrono::DateTime::<chrono::Utc>::from);
+            let last = st
+                .agy_last
+                .as_deref()
+                .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+                .map(|t| t.with_timezone(&chrono::Utc));
+            let ended = written.max(last).unwrap_or_else(chrono::Utc::now);
+            let ts = ended.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
             if let Some(env) = sources::agy_abandon(&conv, route, st, &ts, why) {
                 out.push(Item {
                     seat: route.seat.clone(),
