@@ -5,7 +5,7 @@ use crate::dash::{self, Pending, Tokens, TurnFacts};
 use crate::frame::{tool_update, Envelope};
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
@@ -309,7 +309,8 @@ pub struct TurnState {
     pub facts: TurnFacts,
     pub prompt_open: bool,
     pub codex_total: Option<u64>,
-    pub agy_text: String,
+    /// Antigravity tool calls issued by the last planner row, awaiting results.
+    pub agy_pending: VecDeque<(String, String)>,
 }
 
 fn text_of(v: &Value) -> Option<String> {
@@ -845,288 +846,262 @@ pub fn parse_goose(
 }
 
 // ---------------------------------------------------------------------------
-// Antigravity CLI runs teed by agy-gemini-shim: one JSONL file per run, a
-// `shim_header` line, raw agy stream-json wrapped as `{ts, event:"agy", agy}`,
-// and a closing `shim_exit` line.
+// Antigravity CLI conversation transcripts:
+// `<brain>/<conversation>/.system_generated/logs/transcript.jsonl`, one row per
+// completed step. Rows are untrusted: only the fields read below are used, and
+// every string that reaches a frame goes through the scrubber.
 
-/// Routing parsed from a run file's `shim_header` line.
-#[derive(Debug, Clone, PartialEq)]
-pub struct AgyRun {
-    pub route: Route,
-    pub pid: Option<u32>,
+/// The Buzz `<context>` lines of a prompt, or `None` if the block is absent or
+/// was cut off by agy's field truncation.
+fn context_block(text: &str) -> Option<&str> {
+    let start = if text.starts_with("<context>\n") {
+        "<context>\n".len()
+    } else {
+        text.find("\n<context>\n")? + "\n<context>\n".len()
+    };
+    let end = text[start..].find("\n</context>")? + start;
+    Some(&text[start..end])
 }
 
-fn hex_lower(v: &Value, len: usize) -> Option<String> {
-    v.as_str()
-        .filter(|s| s.len() == len && s.bytes().all(|b| b.is_ascii_hexdigit()))
-        .map(str::to_ascii_lowercase)
+fn hex64_lower(s: &str) -> Option<String> {
+    let s = s.trim();
+    is_hex64(s).then(|| s.to_ascii_lowercase())
 }
 
-/// Reads a run's header; `None` for anything that is not a well-formed header.
-pub fn agy_header(rec: &Value) -> Option<AgyRun> {
-    if rec["event"] != "shim_header" {
-        return None;
-    }
-    let seat = hex_lower(&rec["seat"], 64)?;
-    let channel = rec["channel"]
-        .as_str()
-        .filter(|c| is_uuid(c))
-        .map(str::to_string);
-    Some(AgyRun {
-        route: Route {
-            seat,
-            channel,
-            thread_root: hex_lower(&rec["thread_root"], 64),
-        },
-        pid: rec["pid"].as_u64().and_then(|p| u32::try_from(p).ok()),
+/// Seat and conversation of an agy USER_INPUT. The seat comes from the context
+/// block's `Agent:` line, else the first prompt's `<identity>` line
+/// (`You are X (pubkey <hex>).`). The caller still checks the seat is an
+/// Antigravity seat it serves.
+pub fn agy_user_route(content: &str) -> Option<Route> {
+    let ctx = context_block(content);
+    let line = |key: &str| {
+        ctx.and_then(|c| {
+            c.lines()
+                .find_map(|l| l.strip_prefix(key).map(|v| v.trim().to_string()))
+        })
+    };
+    let seat = line("Agent:").and_then(|v| hex64_lower(&v)).or_else(|| {
+        let start = content.find("\n<identity>\n")? + "\n<identity>\n".len();
+        let end = content[start..].find("\n</identity>")? + start;
+        let body = &content[start..end];
+        let at = body.find("(pubkey ")? + "(pubkey ".len();
+        body.get(at..at + 64).and_then(hex64_lower)
+    })?;
+    let channel = line("Channel:").and_then(|v| {
+        let open = v.rfind("(#")? + 2;
+        let close = v[open..].find(')')? + open;
+        Some(v[open..close].to_string()).filter(|c| is_uuid(c))
+    });
+    let thread_root = line("Thread root:").and_then(|v| hex64_lower(&v));
+    Some(Route {
+        seat,
+        channel,
+        thread_root,
     })
 }
 
-/// Rebuilds just enough prompt shape for `dash::classify` from the header's
-/// `context` text and the list of sections the prompt carried.
-fn agy_prompt_stub(rec: &Value) -> String {
-    let mut text = String::new();
-    if let Some(ctx) = rec["context"].as_str() {
-        text.push_str(&format!("<context>\n{ctx}\n</context>\n"));
-    }
-    for name in rec["sections"].as_array().into_iter().flatten() {
-        if let Some(n) = name.as_str().filter(|n| *n != "context") {
-            text.push_str(&format!("<{n}>\n\n</{n}>\n"));
-        }
-    }
-    text
+/// agy stores tool arguments as JSON-encoded strings (`"buzz"`).
+fn agy_arg(args: &Value, key: &str) -> Option<String> {
+    let raw = args[key].as_str()?;
+    Some(
+        serde_json::from_str::<String>(raw)
+            .unwrap_or_else(|_| raw.to_string())
+            .trim()
+            .to_string(),
+    )
+    .filter(|s| !s.is_empty() && s.len() <= 64)
 }
 
-/// Buzz MCP calls may arrive as agy's generic `call_mcp_tool`; name them like
-/// the other harnesses do so posts are counted.
-fn agy_tool_name(update: &Value) -> String {
-    let name = update["tool_name"]
-        .as_str()
-        .or_else(|| update["tool_info"]["name"].as_str())
-        .unwrap_or("tool");
-    let params = &update["tool_info"]["parameters"];
-    let pick = |keys: &[&str]| {
-        keys.iter()
-            .find_map(|k| params[*k].as_str())
-            .map(str::to_string)
-    };
+/// `call_mcp_tool` is named `<server>__<tool>` like Goose names MCP tools, so
+/// Buzz posts (`buzz__send`) are counted.
+fn agy_tool_name(call: &Value) -> String {
+    let name = call["name"].as_str().unwrap_or("tool");
     if name == "call_mcp_tool" {
-        if let Some(tool) = pick(&["ToolName", "toolName", "tool_name", "Name", "name"]) {
-            let server = pick(&[
-                "ServerName",
-                "serverName",
-                "server_name",
-                "Server",
-                "server",
-            ])
-            .unwrap_or_else(|| "mcp".into());
+        if let Some(tool) = agy_arg(&call["args"], "ToolName") {
+            let server = agy_arg(&call["args"], "ServerName").unwrap_or_else(|| "mcp".into());
             return format!("{server}__{tool}");
         }
     }
     name.to_string()
 }
 
-fn agy_tokens(usage: &Value) -> Option<Tokens> {
-    if !usage.is_object() {
-        return None;
-    }
-    let n = |k: &str| usage[k].as_u64().unwrap_or(0);
-    Some(Tokens {
-        input: n("input_tokens") + n("cache_read_tokens"),
-        output: n("output_tokens"),
-        cache_read: n("cache_read_tokens"),
-        cache_write: 0,
-    })
+fn agy_ts(row: &Value) -> Option<String> {
+    let ts = row["created_at"].as_str()?;
+    ms(ts).map(|_| ts.to_string())
 }
 
-fn agy_fail(
-    ts: &str,
+/// Closes an open agy turn as failed (a turn with no final response).
+pub fn agy_abandon(
+    conv: &str,
     route: &Route,
-    run: &str,
-    turn: &str,
     st: &mut TurnState,
-    message: &str,
-) -> Envelope {
+    ts: &str,
+    why: &str,
+) -> Option<Envelope> {
+    let turn = st.turn.clone()?;
+    st.agy_pending.clear();
     let e = end(
         "turn_error",
         ts,
         route,
-        run,
-        turn,
-        json!({"error": crate::frame::scrub(message)}),
+        conv,
+        &turn,
+        json!({"error": why}),
         st,
-        Some(message),
+        Some(why),
     );
     st.turn = None;
-    st.agy_text.clear();
-    e
+    Some(e)
 }
 
-/// Parses one line of an agy run file. `run` is the file stem: it is both the
-/// session and the turn id, so concurrent runs never share a turn.
-pub fn parse_agy(rec: &Value, run: &str, route: &Route, st: &mut TurnState) -> Vec<Envelope> {
+/// Parses one agy transcript row. `prompt` is the USER_INPUT text to classify
+/// (from the untruncated transcript when available). The turn id is
+/// `<conversation>:<USER_INPUT step>`, so concurrent conversations never share
+/// a turn.
+pub fn parse_agy(
+    row: &Value,
+    conv: &str,
+    route: &Route,
+    prompt: Option<&str>,
+    st: &mut TurnState,
+) -> Vec<Envelope> {
     let mut out = Vec::new();
-    let ts = rec["ts"].as_str().unwrap_or_default().to_string();
-    if ms(&ts).is_none() {
+    let Some(ts) = agy_ts(row) else {
         return out;
-    }
-    match rec["event"].as_str() {
-        Some("shim_header") => {
-            if st.turn.is_some() {
-                return out;
-            }
-            begin(st, run, &ts);
-            st.facts.see_prompt(&agy_prompt_stub(rec));
-            let mut e = envelope("turn_started", &ts, route, run, run, json!({}));
-            e.started_at = Some(ts.clone());
+    };
+    let step = row["step_index"].as_u64().unwrap_or(0);
+    let kind = row["type"].as_str().unwrap_or_default();
+    let status = row["status"].as_str().unwrap_or_default();
+    if kind == "USER_INPUT" {
+        if let Some(e) = agy_abandon(
+            conv,
+            route,
+            st,
+            &ts,
+            "agy run ended without a final response",
+        ) {
             out.push(e);
         }
-        Some("agy") => {
-            let Some(turn) = st.turn.clone() else {
-                return out;
-            };
-            let a = &rec["agy"];
-            match a["event"].as_str() {
-                Some("init") => {
-                    if let Some(m) = a["init"]["model"].as_str() {
-                        st.facts.see_model(m);
-                    }
+        let turn = format!("{conv}:{step}");
+        begin(st, &turn, &ts);
+        if let Some(p) = prompt {
+            st.facts.see_prompt(p);
+        }
+        let mut e = envelope("turn_started", &ts, route, conv, &turn, json!({}));
+        e.started_at = Some(ts.clone());
+        out.push(e);
+        return out;
+    }
+    if !matches!(kind, "PLANNER_RESPONSE" | "GENERIC" | "ERROR_MESSAGE") {
+        return out;
+    }
+    let turn = match st.turn.clone() {
+        Some(t) => t,
+        None => {
+            // Picked up mid-run (bridge restart): adopt a turn from here.
+            let t = format!("{conv}:{step}");
+            begin(st, &t, &ts);
+            out.push(envelope(
+                "turn_started",
+                &ts,
+                route,
+                conv,
+                &t,
+                json!({"adopted": true}),
+            ));
+            t
+        }
+    };
+    match kind {
+        "PLANNER_RESPONSE" => {
+            if let Some(m) = row["model"].as_str() {
+                st.facts.see_model(m);
+            }
+            let n = |k: &str| row[k].as_u64().unwrap_or(0);
+            if row["input_tokens"].is_u64() || row["output_tokens"].is_u64() {
+                st.facts.see_usage(Tokens {
+                    input: n("input_tokens") + n("cache_read_tokens"),
+                    output: n("output_tokens"),
+                    cache_read: n("cache_read_tokens"),
+                    cache_write: 0,
+                });
+            }
+            let calls = row["tool_calls"].as_array().cloned().unwrap_or_default();
+            for (i, call) in calls.iter().enumerate() {
+                let id = format!("{conv}:{step}:{i}");
+                let name = agy_tool_name(call);
+                st.facts.see_tool(&name);
+                if st.agy_pending.len() < MAX_TURN_TOOL_NAMES {
+                    st.agy_pending.push_back((id.clone(), name.clone()));
                 }
-                Some("step_update") => {
-                    let u = &a["step_update"];
-                    match u["step_type"].as_str() {
-                        Some("tool") => {
-                            let id = format!("{run}:{}", u["step_index"]);
-                            let state = u["state"].as_str().unwrap_or_default();
-                            if !st.names.contains_key(&id) {
-                                let name = agy_tool_name(u);
-                                st.facts.see_tool(&name);
-                                record_tool_name(st, &id, &name);
-                                out.push(envelope(
-                                    "acp_read",
-                                    &ts,
-                                    route,
-                                    run,
-                                    &turn,
-                                    tool_update(
-                                        run,
-                                        &id,
-                                        Some(&name),
-                                        "pending",
-                                        Some(&u["tool_info"]["parameters"]),
-                                        None,
-                                    ),
-                                ));
-                            }
-                            if state != "ACTIVE" && state != "PENDING" {
-                                let ok = state == "DONE" && u["tool_info"]["error"].is_null();
-                                if !ok {
-                                    st.facts.last_tool_failed = true;
-                                }
-                                let name = st.names.remove(&id);
-                                let output = match &u["tool_info"]["output"] {
-                                    Value::Null => None,
-                                    v => Some(v.clone()),
-                                };
-                                out.push(envelope(
-                                    "acp_read",
-                                    &ts,
-                                    route,
-                                    run,
-                                    &turn,
-                                    tool_update(
-                                        run,
-                                        &id,
-                                        name.as_deref(),
-                                        if ok { "completed" } else { "failed" },
-                                        None,
-                                        output.as_ref(),
-                                    ),
-                                ));
-                            }
-                        }
-                        Some("agent_response") => {
-                            if let Some(d) = u["text_delta"].as_str() {
-                                if st.agy_text.len() < 64 * 1024 {
-                                    st.agy_text.push_str(d);
-                                }
-                            }
-                            if u["state"] == "DONE" {
-                                let text = std::mem::take(&mut st.agy_text);
-                                st.facts.see_text(&text);
-                            }
-                        }
-                        _ => {}
-                    }
+                out.push(envelope(
+                    "acp_read",
+                    &ts,
+                    route,
+                    conv,
+                    &turn,
+                    tool_update(conv, &id, Some(&name), "pending", Some(&call["args"]), None),
+                ));
+            }
+            if calls.is_empty() {
+                if let Some(t) = row["content"].as_str() {
+                    st.facts.see_text(t);
                 }
-                Some("result") => {
-                    let r = &a["result"];
-                    if let Some(t) = agy_tokens(&r["usage"]) {
-                        st.facts.see_usage(t);
-                    }
-                    if let Some(text) = r["response"].as_str() {
-                        st.facts.see_text(text);
-                    }
-                    let status = r["status"].as_str().unwrap_or("SUCCESS");
-                    if status == "SUCCESS" {
-                        out.push(end(
-                            "turn_completed",
-                            &ts,
-                            route,
-                            run,
-                            &turn,
-                            json!({"outcome": "completed"}),
-                            st,
-                            None,
-                        ));
-                        st.turn = None;
-                        st.agy_text.clear();
-                    } else {
-                        let message = r["error"]
-                            .as_str()
-                            .or_else(|| r["error"]["message"].as_str())
-                            .map(str::to_string)
-                            .unwrap_or_else(|| format!("agy result {status}"));
-                        out.push(agy_fail(&ts, route, run, &turn, st, &message));
-                    }
-                }
-                Some("error") => {
-                    let message = a["message"]
-                        .as_str()
-                        .or_else(|| a["error"]["message"].as_str())
-                        .or_else(|| a["error"].as_str())
-                        .unwrap_or("Antigravity CLI reported an error")
-                        .to_string();
-                    out.push(agy_fail(&ts, route, run, &turn, st, &message));
-                }
-                _ => {}
+                st.agy_pending.clear();
+                out.push(end(
+                    "turn_completed",
+                    &ts,
+                    route,
+                    conv,
+                    &turn,
+                    json!({"outcome": "completed"}),
+                    st,
+                    None,
+                ));
+                st.turn = None;
             }
         }
-        Some("shim_exit") => {
-            if let Some(turn) = st.turn.clone() {
-                let message = rec["error"]
-                    .as_str()
-                    .unwrap_or("agy exited without a result")
-                    .to_string();
-                out.push(agy_fail(&ts, route, run, &turn, st, &message));
+        "GENERIC" => {
+            // Tool results follow their planner row in call order.
+            let Some((id, name)) = st.agy_pending.pop_front() else {
+                return out;
+            };
+            let ok = matches!(status, "DONE" | "RUNNING");
+            if !ok {
+                st.facts.last_tool_failed = true;
             }
+            let output = row["error"]
+                .as_str()
+                .filter(|_| !ok)
+                .or_else(|| row["content"].as_str())
+                .map(|s| Value::String(s.to_string()));
+            out.push(envelope(
+                "acp_read",
+                &ts,
+                route,
+                conv,
+                &turn,
+                tool_update(
+                    conv,
+                    &id,
+                    Some(&name),
+                    if ok { "completed" } else { "failed" },
+                    None,
+                    output.as_ref(),
+                ),
+            ));
+        }
+        "ERROR_MESSAGE" => {
+            // agy retries the model call after these.
+            let e = row["error"]
+                .as_str()
+                .or_else(|| row["content"].as_str())
+                .unwrap_or("model error");
+            st.facts.see_retry(e);
         }
         _ => {}
     }
     out
-}
-
-/// Ends a run whose shim process died without writing `shim_exit`.
-pub fn agy_orphaned(run: &str, route: &Route, st: &mut TurnState, ts: &str) -> Option<Envelope> {
-    let turn = st.turn.clone()?;
-    Some(agy_fail(
-        ts,
-        route,
-        run,
-        &turn,
-        st,
-        "agy-gemini-shim exited without a result",
-    ))
 }
 
 /// Lists `.jsonl` files under `root` up to `depth` subdirectories deep.
@@ -1217,35 +1192,58 @@ mod tests {
         assert_eq!(split_conversation("not-a-channel"), (None, None));
     }
 
-    fn agy_lines(run_pid: u32, tool_ok: bool, result: Value) -> Vec<Value> {
+    const NEON: &str = "e0c5d095ace37f33835c6105e2123a396363a162fb2b78d2f5b8e5601c2977bd";
+
+    fn agy_prompt() -> String {
+        format!("<USER_REQUEST>\n<context>\nScope: thread\nSession scope: thread\nChannel: buzz-agent-fleet (#2e80ec3c-adf3-4715-9113-a241d273a57e)\nThread root: {}\nAgent: {NEON}\n</context>\n\n<mention>\nx\n</mention>\n\n<buzz-event>\n{{}}\n</buzz-event>\n</USER_REQUEST>", "b".repeat(64))
+    }
+
+    // Row shapes copied from live ~/.gemini/antigravity-cli/brain transcripts.
+    fn agy_rows(tool_status: &str) -> Vec<Value> {
         vec![
-            json!({"ts":"2026-12-02T20:00:00.000Z","event":"shim_header","v":1,"run":"r","pid":run_pid,
-                "seat":"E".repeat(64),"channel":"11111111-1111-4111-8111-111111111111","thread_root":"b".repeat(64),
-                "context":"Scope: thread\nChannel: buzz-agent-fleet (#11111111-1111-4111-8111-111111111111)","sections":["context","mention","buzz-event"]}),
-            json!({"ts":"2026-12-02T20:00:00.100Z","event":"agy","agy":{"event":"init","conversation_id":"c","init":{"model":"gemini-4-neon-high"}}}),
-            json!({"ts":"2026-12-02T20:00:05.000Z","event":"agy","agy":{"event":"step_update","step_update":{"step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"date -u"}}}}}),
-            json!({"ts":"2026-12-02T20:00:05.100Z","event":"agy","agy":{"event":"step_update","step_update":{"step_index":2,"state":if tool_ok {"DONE"} else {"ERROR"},"step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"date -u"},"output":"Thu Dec  3"}}}}),
-            json!({"ts":"2026-12-02T20:00:06.000Z","event":"agy","agy":{"event":"step_update","step_update":{"step_index":3,"state":"DONE","step_type":"tool","tool_name":"call_mcp_tool","tool_info":{"name":"call_mcp_tool","parameters":{"ServerName":"buzz","ToolName":"send","Arguments":{"text":"hi"}},"output":"sent"}}}}),
-            json!({"ts":"2026-12-02T20:00:07.000Z","event":"agy","agy":{"event":"step_update","step_update":{"step_index":5,"state":"ACTIVE","step_type":"agent_response","text_delta":"Posted the "}}}),
-            json!({"ts":"2026-12-02T20:00:07.500Z","event":"agy","agy":{"event":"step_update","step_update":{"step_index":5,"state":"DONE","step_type":"agent_response","text_delta":"fleet report."}}}),
-            json!({"ts":"2026-12-02T20:00:19.000Z","event":"agy","agy":{"event":"result","result":result}}),
-            json!({"ts":"2026-12-02T20:00:19.100Z","event":"shim_exit","code":0,"signal":null,"error":null}),
+            json!({"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-03T02:51:44Z","content":agy_prompt()}),
+            json!({"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-03T02:51:44Z","model":"gemini-4-neon-high","input_tokens":9597,"cache_read_tokens":0,"output_tokens":451,"thinking":"t",
+                "tool_calls":[{"name":"run_command","args":{"CommandLine":"\"date -u\"","WaitMsBeforeAsync":"10000"}},
+                              {"name":"call_mcp_tool","args":{"ServerName":"\"buzz\"","ToolName":"\"send\"","Arguments":"{\"text\":\"hi\"}"}}]}),
+            json!({"step_index":2,"source":"MODEL","type":"GENERIC","status":tool_status,"created_at":"2026-12-03T02:51:50Z","content":"Command output: Thu Dec 3","error":"exit status 1"}),
+            json!({"step_index":3,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-03T02:51:51Z","content":"sent"}),
+            json!({"step_index":4,"source":"SYSTEM","type":"ERROR_MESSAGE","status":"DONE","created_at":"2026-12-03T02:51:52Z","error":"model output error: 429 rate limit"}),
+            json!({"step_index":5,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-03T02:52:03Z","model":"gemini-4-neon-high","input_tokens":5091,"cache_read_tokens":10178,"output_tokens":10,"content":"Posted the fleet report."}),
         ]
     }
 
-    fn replay(lines: &[Value], run: &str) -> Vec<Envelope> {
-        let header = agy_header(&lines[0]).expect("header");
+    fn replay_agy(rows: &[Value], conv: &str) -> Vec<Envelope> {
+        let prompt = agy_prompt();
+        let route = agy_user_route(&prompt).unwrap();
         let mut st = TurnState::default();
-        lines
-            .iter()
-            .flat_map(|l| parse_agy(l, run, &header.route, &mut st))
+        rows.iter()
+            .flat_map(|r| {
+                let p = (r["type"] == "USER_INPUT").then_some(prompt.as_str());
+                parse_agy(r, conv, &route, p, &mut st)
+            })
             .collect()
     }
 
     #[test]
-    fn agy_run_is_one_live_turn_with_tools_real_work_and_final_text() {
-        let ok = json!({"status":"SUCCESS","response":"Posted the fleet report.","usage":{"input_tokens":100,"output_tokens":20,"cache_read_tokens":50}});
-        let envs = replay(&agy_lines(1, true, ok), "run-a");
+    fn agy_routes_from_context_or_identity_and_rejects_cut_blocks() {
+        let r = agy_user_route(&agy_prompt()).unwrap();
+        assert_eq!(r.seat, NEON);
+        assert_eq!(
+            r.channel.as_deref(),
+            Some("2e80ec3c-adf3-4715-9113-a241d273a57e")
+        );
+        assert_eq!(r.thread_root, Some("b".repeat(64)));
+        // First prompt: Goose system prompt first, context cut by truncation.
+        let first = format!("<USER_REQUEST>\nYou are goose\n\n<identity>\nYou are Neon (pubkey {NEON}).\n</identity>\n<context>\nScope: thread\nChannel: x (#2e80ec3c-adf3-");
+        let r = agy_user_route(&first).unwrap();
+        assert_eq!((r.seat.as_str(), r.channel), (NEON, None));
+        assert!(agy_user_route("Use run_command to run `ls`").is_none());
+        assert!(agy_user_route("<context>\nAgent: nothex\n</context>").is_none());
+    }
+
+    #[test]
+    fn agy_turn_has_live_tools_real_work_posts_and_final_text() {
+        let envs = replay_agy(&agy_rows("DONE"), "conv1");
         let kinds: Vec<&str> = envs.iter().map(|e| e.kind.as_str()).collect();
         assert_eq!(
             kinds,
@@ -1258,15 +1256,10 @@ mod tests {
                 "turn_completed"
             ]
         );
-        // The tool call is published at its own timestamp, not at turn end.
-        assert_eq!(envs[1].timestamp, "2026-12-02T20:00:05.000Z");
-        assert_eq!(envs[1].payload["params"]["update"]["status"], "pending");
-        assert_eq!(envs[2].payload["params"]["update"]["status"], "completed");
-        assert!(envs.iter().all(|e| e.turn_id.as_deref() == Some("run-a")));
-        assert_eq!(
-            envs[0].channel_id.as_deref(),
-            Some("11111111-1111-4111-8111-111111111111")
-        );
+        assert!(envs.iter().all(|e| e.turn_id.as_deref() == Some("conv1:0")));
+        assert_eq!(envs[1].timestamp, "2026-12-03T02:51:44Z");
+        assert_eq!(envs[2].payload["params"]["update"]["title"], "buzz__send");
+        assert_eq!(envs[3].payload["params"]["update"]["status"], "completed");
         assert_eq!(envs[0].payload["threadRootEventId"], "b".repeat(64));
         let end = envs.last().unwrap();
         let d = &end.payload["dash"];
@@ -1276,7 +1269,9 @@ mod tests {
         assert_eq!(d["workMs"], 19_000);
         assert_eq!(d["model"], "gemini-4-neon-high");
         assert_eq!(d["medium"], "channel");
-        assert_eq!(d["tokIn"], 150);
+        assert_eq!(d["tokIn"], 9597 + 5091 + 10178);
+        assert_eq!(d["retries"], 1);
+        assert_eq!(d["rateLimited"], 1);
         assert!(end
             .summarize
             .as_ref()
@@ -1286,78 +1281,62 @@ mod tests {
     }
 
     #[test]
-    fn agy_failure_ends_the_turn_as_failed() {
-        let failed = json!({"status":"ERROR","error":{"message":"RESOURCE_EXHAUSTED quota"}});
-        let envs = replay(&agy_lines(1, false, failed), "run-f");
-        let end = envs.last().unwrap();
-        assert_eq!(end.kind, "turn_error");
-        assert_eq!(end.payload["dash"]["result"], "fail");
-        assert_eq!(
-            envs.iter().filter(|e| e.kind.starts_with("turn_")).count(),
-            2
-        );
-
-        // agy died without a result line: the shim_exit closes the turn as failed.
-        let mut lines = agy_lines(1, true, json!({}));
-        lines.remove(7);
-        lines[7] = json!({"ts":"2026-12-02T20:00:19.100Z","event":"shim_exit","code":1,"signal":null,"error":"agy failed: exit code 1"});
-        let envs = replay(&lines, "run-x");
-        assert_eq!(envs.last().unwrap().kind, "turn_error");
-        assert_eq!(envs.last().unwrap().payload["dash"]["workMs"], 19_100);
-
-        // The shim was killed before shim_exit: the bridge closes it as orphaned.
-        let header = agy_header(&lines[0]).unwrap();
-        let mut st = TurnState::default();
-        for l in &lines[..4] {
-            parse_agy(l, "run-k", &header.route, &mut st);
-        }
-        let e = agy_orphaned("run-k", &header.route, &mut st, "2026-12-02T20:01:00.000Z").unwrap();
-        assert_eq!(e.kind, "turn_error");
-        assert!(st.turn.is_none());
-        assert!(
-            agy_orphaned("run-k", &header.route, &mut st, "2026-12-02T20:01:01.000Z").is_none()
-        );
+    fn agy_failed_tool_and_abandoned_run_report_failure() {
+        let envs = replay_agy(&agy_rows("ERROR"), "conv2");
+        assert_eq!(envs[3].payload["params"]["update"]["status"], "failed");
+        // Run dies after the tools; the next prompt closes it as failed.
+        let mut rows = agy_rows("DONE");
+        rows.truncate(4);
+        let mut next = rows[0].clone();
+        next["step_index"] = json!(9);
+        next["created_at"] = json!("2026-12-03T03:00:00Z");
+        rows.push(next);
+        let envs = replay_agy(&rows, "conv3");
+        let ends: Vec<_> = envs.iter().filter(|e| e.kind == "turn_error").collect();
+        assert_eq!(ends.len(), 1);
+        assert_eq!(ends[0].turn_id.as_deref(), Some("conv3:0"));
+        assert_eq!(ends[0].payload["dash"]["result"], "fail");
+        assert_eq!(envs.last().unwrap().kind, "turn_started");
+        assert_eq!(envs.last().unwrap().turn_id.as_deref(), Some("conv3:9"));
     }
 
     #[test]
-    fn concurrent_agy_runs_stay_separate_turns() {
-        let ok = json!({"status":"SUCCESS","response":"done"});
-        let a = agy_lines(135100, true, ok.clone());
-        let b = agy_lines(164759, true, ok);
-        let header = agy_header(&a[0]).unwrap();
-        let (mut sa, mut sb) = (TurnState::default(), TurnState::default());
+    fn concurrent_agy_conversations_stay_separate() {
+        let rows = agy_rows("DONE");
+        let route = agy_user_route(&agy_prompt()).unwrap();
+        let (mut a, mut b) = (TurnState::default(), TurnState::default());
         let mut envs = Vec::new();
-        // Interleave the two files line by line, as two live runs would be read.
-        for (la, lb) in a.iter().zip(b.iter()) {
-            envs.extend(parse_agy(la, "run-1", &header.route, &mut sa));
-            envs.extend(parse_agy(lb, "run-2", &header.route, &mut sb));
+        for r in &rows {
+            envs.extend(parse_agy(r, "convA", &route, None, &mut a));
+            envs.extend(parse_agy(r, "convB", &route, None, &mut b));
         }
-        for run in ["run-1", "run-2"] {
+        for conv in ["convA", "convB"] {
             let mine: Vec<_> = envs
                 .iter()
-                .filter(|e| e.turn_id.as_deref() == Some(run))
+                .filter(|e| e.session_id.as_deref() == Some(conv))
                 .collect();
             assert_eq!(mine.first().unwrap().kind, "turn_started");
             assert_eq!(mine.last().unwrap().kind, "turn_completed");
             assert_eq!(mine.last().unwrap().payload["dash"]["tools"], 2);
-            assert!(mine.iter().all(|e| e.session_id.as_deref() == Some(run)));
+            assert!(mine
+                .iter()
+                .all(|e| e.turn_id.as_deref() == Some(&format!("{conv}:0"))));
         }
     }
 
     #[test]
-    fn no_secret_reaches_the_frame_from_an_agy_run() {
+    fn no_secret_reaches_the_frame_from_an_agy_transcript() {
         let bearer = "Bearer SUPERSECRETBUZZTOKEN0123456789";
         let gemini = r#"{"access_token":"ya29.a0AfB_byCsecretAccessToken1234567890","refresh_token":"1//0gSecretRefreshToken1234567890abc","client_secret":"GOCSPX-secretclient"}"#;
-        let mut lines = agy_lines(
-            1,
-            true,
-            json!({"status":"SUCCESS","response":format!("token {bearer}")}),
-        );
-        lines[2]["agy"]["step_update"]["tool_info"]["parameters"] = json!({"CommandLine": format!("curl -H 'Authorization: {bearer}' http://127.0.0.1/mcp; cat ~/.gemini/oauth_creds.json")});
-        lines[3]["agy"]["step_update"]["tool_info"]["output"] = Value::String(gemini.into());
-        lines[4]["agy"]["step_update"]["tool_info"]["parameters"]["Arguments"] =
-            json!({"headers": {"Authorization": bearer}});
-        let envs = replay(&lines, "run-s");
+        let mut rows = agy_rows("DONE");
+        rows[1]["tool_calls"][0]["args"]["CommandLine"] =
+            json!(format!("\"curl -H 'Authorization: {bearer}' http://127.0.0.1/mcp; cat ~/.gemini/oauth_creds.json\""));
+        rows[1]["tool_calls"][1]["args"]["Arguments"] = json!(format!(
+            "{{\"headers\":{{\"Authorization\":\"{bearer}\"}}}}"
+        ));
+        rows[2]["content"] = json!(gemini);
+        rows[5]["content"] = json!(format!("token {bearer} {gemini}"));
+        let envs = replay_agy(&rows, "conv-s");
         let text = crate::frame::seal(&envs).unwrap().to_string();
         for needle in [
             "SUPERSECRETBUZZTOKEN",
@@ -1367,18 +1346,5 @@ mod tests {
         ] {
             assert!(!text.contains(needle), "leaked {needle}");
         }
-    }
-
-    #[test]
-    fn agy_header_requires_a_seat_pubkey() {
-        assert!(agy_header(&json!({"event":"shim_header","seat":null})).is_none());
-        assert!(agy_header(&json!({"event":"agy","seat":"e".repeat(64)})).is_none());
-        let h = agy_header(
-            &json!({"event":"shim_header","seat":"E".repeat(64),"channel":"nope","pid":7}),
-        )
-        .unwrap();
-        assert_eq!(h.route.seat, "e".repeat(64));
-        assert_eq!(h.route.channel, None);
-        assert_eq!(h.pid, Some(7));
     }
 }

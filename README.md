@@ -17,7 +17,7 @@ The telemetry daemon and the Buzz UI plugin live in separate repositories to pre
 
 1. **Seat discovery:** Reads non-secret seat metadata (`identities.json`) and harness session routing files from Buzz Desktop's local data directory.
 2. **Credential loading:** Loads seat signing keys through a pluggable `KeyProvider` (external credential helper via `BUZZ_TELEMETRY_KEY_CMD`, or Linux Secret Service read-only). Every loaded key is verified to derive its seat's declared public key before use.
-3. **Fail-closed tailing:** Tails Claude Code JSONL transcripts (both built-in `buzz.claude-code` and `kvncrw.claude-subscription`), Codex rollout JSONL files, and Goose's SQLite `sessions.db` (read-only with busy timeout). Goose seats whose turns run inside the Antigravity CLI (Goose provider `gemini-cli` behind an `agy-gemini-shim`) are read from the shim's per-run JSONL files instead: a `shim_header` line naming the seat, channel and thread root, the raw `agy` stream-json lines with a timestamp, and a closing `shim_exit` line. Goose keeps only the prompt and a "Done." stub for those runs, so a seat with run files gets no Goose turns.
+3. **Fail-closed tailing:** Tails Claude Code JSONL transcripts (both built-in `buzz.claude-code` and `kvncrw.claude-subscription`), Codex rollout JSONL files, and Goose's SQLite `sessions.db` (read-only with busy timeout). Goose seats on the `gemini-cli` provider run their turns inside the Antigravity CLI, so their turns come from agy's own per-conversation transcripts (`<brain>/<conversation>/.system_generated/logs/transcript.jsonl`, routed by the Buzz `<context>` block of each USER_INPUT, read untruncated from `transcript_full.jsonl`). Goose keeps only the prompt and a "Done." stub for those seats, so their Goose turns are skipped (Goose error rows still report runs that failed before agy started).
 4. **Secret scrubbing and budgeting:** Redacts PEM private keys, embedded URL credentials, Nostr `nsec1` keys, API tokens, JWTs, HTTP `Bearer`/`Basic` auth, and key-value secrets (including JSON `"api_key": "..."` pairs) before encryption or summarization. Envelopes are capped under the 65,535-byte observer limit so an oversized event cannot wedge a seat lane.
 5. **Durable cursors:** Batches at most one frame per seat every 6 seconds and persists `cursors.json` atomically (`0600` in a `0700` directory) strictly behind relay `OK` acknowledgements.
 
@@ -104,7 +104,7 @@ All optional features fail closed and default off:
 | `BUZZ_CLAUDE_PROJECTS_DIR` | Override Claude Code transcripts directory | `~/.claude/projects` |
 | `BUZZ_CODEX_SESSIONS_DIR` | Override Codex sessions directory | `~/.local/share/buzz/codex-home/sessions` |
 | `BUZZ_GOOSE_DB` | Override Goose SQLite database path | `~/.local/share/goose/sessions/sessions.db` |
-| `BUZZ_AGY_TURNS_DIR` | Override the agy-gemini-shim run-file directory | `~/.local/state/agy-gemini-shim/turns` |
+| `BUZZ_AGY_BRAIN_DIR` | Override the Antigravity CLI conversation directory | `~/.gemini/antigravity-cli/brain` |
 
 ## Payload contract (`payload.dash` v1)
 

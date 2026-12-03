@@ -6,14 +6,13 @@ use crate::dash::{self, build_http_client, Cache, Submitted, Summarizer, Summary
 use crate::frame::{build_frame, enforce_budget, seal, Envelope};
 use crate::keys::KeyProvider;
 use crate::seats::{filter_seats, load_seats, Harness, Seat, SeatFilter};
-use crate::sources::{
-    self, claude_routes, codex_routes, read_lines, AgyRun, Item, Route, TurnState,
-};
+use crate::sources::{self, claude_routes, codex_routes, read_lines, Item, Route, TurnState};
 use anyhow::{anyhow, Context, Result};
 use buzz_ws_client::NostrWsConnection;
 use nostr::{Keys, PublicKey};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -34,6 +33,8 @@ pub const HEARTBEAT_EVERY: Duration = Duration::from_secs(600);
 const MAX_TURN_STATES: usize = 2_048;
 /// Evict idle turn states untouched for this long.
 const TURN_STATE_IDLE_TTL: Duration = Duration::from_secs(3_600);
+/// An open agy turn with no new transcript row for this long is closed failed.
+const AGY_TURN_IDLE: Duration = Duration::from_secs(40 * 60);
 /// Maximum time shutdown waits for cursor persistence before exiting.
 const SHUTDOWN_PERSIST_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -68,7 +69,7 @@ pub struct Paths {
     pub claude_projects: PathBuf,
     pub codex_sessions: PathBuf,
     pub goose_db: PathBuf,
-    pub agy_turns: PathBuf,
+    pub agy_brain: PathBuf,
     pub cursors: PathBuf,
     pub summaries: PathBuf,
 }
@@ -92,8 +93,8 @@ impl Paths {
                 .unwrap_or_else(|| home.join(".local/share/buzz/codex-home/sessions")),
             goose_db: env_path("BUZZ_GOOSE_DB")
                 .unwrap_or_else(|| home.join(".local/share/goose/sessions/sessions.db")),
-            agy_turns: env_path("BUZZ_AGY_TURNS_DIR")
-                .unwrap_or_else(|| home.join(".local/state/agy-gemini-shim/turns")),
+            agy_brain: env_path("BUZZ_AGY_BRAIN_DIR")
+                .unwrap_or_else(|| home.join(".gemini/antigravity-cli/brain")),
             cursors: state_root.join("cursors.json"),
             summaries: state_root.join("summaries.json"),
         }
@@ -241,8 +242,10 @@ pub struct Bridge {
     turns: HashMap<String, (TurnState, Instant)>,
     claude: HashMap<String, Route>,
     codex: HashMap<String, Route>,
-    agy: HashMap<String, Option<AgyRun>>,
+    /// Goose seats whose provider is gemini-cli: their turns run inside agy.
     agy_seats: HashSet<String>,
+    /// Route of each agy transcript's current turn; `None` = not a served seat.
+    agy: HashMap<String, Option<Route>>,
     routes_at: Option<Instant>,
     undurable: bool,
     save_warned_at: Option<Instant>,
@@ -347,8 +350,8 @@ impl Bridge {
             turns: HashMap::new(),
             claude: HashMap::new(),
             codex: HashMap::new(),
-            agy: HashMap::new(),
             agy_seats: HashSet::new(),
+            agy: HashMap::new(),
             routes_at: None,
             undurable: false,
             save_warned_at: None,
@@ -536,7 +539,7 @@ impl Bridge {
         for p in sources::transcripts(&self.paths.claude_projects, 1)
             .into_iter()
             .chain(sources::transcripts(&self.paths.codex_sessions, 4))
-            .chain(sources::transcripts(&self.paths.agy_turns, 0))
+            .chain(agy_transcripts(&self.paths.agy_brain))
         {
             let key = p.display().to_string();
             self.cursors
@@ -578,6 +581,19 @@ impl Bridge {
         {
             self.claude = claude_routes(&self.paths.state_dir);
             self.codex = codex_routes(&self.paths.state_dir);
+            match gemini_cli_seats(&self.paths.goose_db) {
+                Ok(seats) => {
+                    self.agy_seats = seats
+                        .into_iter()
+                        .filter(|s| {
+                            self.lanes
+                                .get(s)
+                                .is_some_and(|l| l.seat.harness_kind() == Some(Harness::Goose))
+                        })
+                        .collect()
+                }
+                Err(e) => tracing::debug!("goose providers: {e}"),
+            }
             self.routes_at = Some(Instant::now());
         }
     }
@@ -592,7 +608,7 @@ impl Bridge {
             let Some(route) = self.claude.get(&stem).cloned() else {
                 continue;
             };
-            self.tail_jsonl(&p, &stem, &route, Tail::Claude, &mut out);
+            self.tail_jsonl(&p, &stem, &route, true, &mut out);
         }
         for p in sources::transcripts(&self.paths.codex_sessions, 4) {
             let Some(stem) = p.file_stem().map(|s| s.to_string_lossy().to_string()) else {
@@ -605,9 +621,11 @@ impl Bridge {
             let Some(route) = self.codex.get(&thread).cloned() else {
                 continue;
             };
-            self.tail_jsonl(&p, &thread, &route, Tail::Codex, &mut out);
+            self.tail_jsonl(&p, &thread, &route, false, &mut out);
         }
-        self.tail_agy(&mut out);
+        if !self.agy_seats.is_empty() {
+            self.tail_agy(&mut out);
+        }
         if let Err(e) = self.tail_goose(&mut out) {
             tracing::debug!("goose read: {e}");
         }
@@ -619,7 +637,7 @@ impl Bridge {
         path: &Path,
         session: &str,
         route: &Route,
-        kind: Tail,
+        claude: bool,
         out: &mut Vec<Item>,
     ) {
         let key = path.display().to_string();
@@ -639,10 +657,10 @@ impl Bridge {
         *touched = now;
         for (line, end) in lines {
             if let Ok(rec) = serde_json::from_str::<Value>(&line) {
-                let envs = match kind {
-                    Tail::Claude => sources::parse_claude(&rec, session, route, st),
-                    Tail::Codex => sources::parse_codex(&rec, session, route, st),
-                    Tail::Agy => sources::parse_agy(&rec, session, route, st),
+                let envs = if claude {
+                    sources::parse_claude(&rec, session, route, st)
+                } else {
+                    sources::parse_codex(&rec, session, route, st)
                 };
                 for env in envs {
                     out.push(Item {
@@ -724,9 +742,12 @@ impl Bridge {
             let Some((Some(seat), conv)) = tags.get(&sid).cloned() else {
                 continue;
             };
-            // The agy run files carry this seat's real turns; Goose only keeps
-            // the prompt and a "Done." stub for them.
-            if self.agy_seats.contains(&seat) {
+            // agy transcripts carry this seat's turns; Goose keeps only the
+            // prompt and a "Done." stub. A Goose error row still reports a run
+            // that failed before agy could start.
+            if self.agy_seats.contains(&seat)
+                && !(role == "assistant" && content.contains("\"error\""))
+            {
                 continue;
             }
             let (channel, thread_root) = conv
@@ -760,60 +781,90 @@ impl Bridge {
         Ok(())
     }
 
-    /// Tails agy-gemini-shim run files for Goose seats whose turns run inside
-    /// the Antigravity CLI. A run file without a valid header for a loaded
-    /// Goose seat is ignored.
+    /// Tails Antigravity CLI transcripts for gemini-cli Goose seats.
     fn tail_agy(&mut self, out: &mut Vec<Item>) {
-        let files = sources::transcripts(&self.paths.agy_turns, 0);
+        let files = agy_transcripts(&self.paths.agy_brain);
         let live: HashSet<String> = files.iter().map(|p| p.display().to_string()).collect();
         self.agy.retain(|k, _| live.contains(k));
+        let now = Instant::now();
         for p in files {
             let key = p.display().to_string();
-            if !self.agy.contains_key(&key) {
-                let Ok(first) = read_lines(&p, 0).map(|l| l.into_iter().next()) else {
+            let Some(conv) = p
+                .ancestors()
+                .nth(3)
+                .and_then(|d| d.file_name())
+                .map(|s| s.to_string_lossy().to_string())
+            else {
+                continue;
+            };
+            let pos = *self.cursors.read.entry(key.clone()).or_insert(0);
+            let Ok(lines) = read_lines(&p, pos) else {
+                continue;
+            };
+            let full = p.with_file_name("transcript_full.jsonl");
+            let mut start = pos;
+            for (line, end) in lines {
+                let Ok(row) = serde_json::from_str::<Value>(&line) else {
+                    start = end;
                     continue;
                 };
-                // No complete header line yet: look again next poll.
-                let Some((line, _)) = first else {
-                    continue;
-                };
-                let run = serde_json::from_str::<Value>(&line)
-                    .ok()
-                    .and_then(|v| sources::agy_header(&v))
-                    .filter(|r| {
-                        self.lanes
-                            .get(&r.route.seat)
-                            .is_some_and(|l| l.seat.harness_kind() == Some(Harness::Goose))
+                let step = row["step_index"].as_u64();
+                let user_input = row["type"] == "USER_INPUT";
+                let mut prompt = None;
+                if user_input || !self.agy.contains_key(&key) {
+                    // Routing needs the untruncated prompt: transcript.jsonl
+                    // cuts long fields, often before the <context> block.
+                    let text = agy_user_input(&full, step, user_input).or_else(|| {
+                        row["content"]
+                            .as_str()
+                            .map(str::to_string)
+                            .filter(|_| user_input)
                     });
-                if let Some(r) = &run {
-                    self.agy_seats.insert(r.route.seat.clone());
+                    let route = text
+                        .as_deref()
+                        .and_then(sources::agy_user_route)
+                        .filter(|r| self.agy_seats.contains(&r.seat));
+                    if user_input || route.is_some() {
+                        self.agy.insert(key.clone(), route);
+                    }
+                    prompt = text;
                 }
-                self.agy.insert(key.clone(), run);
-            }
-            let Some(Some(run)) = self.agy.get(&key).cloned() else {
-                continue;
-            };
-            let Some(stem) = p.file_stem().map(|s| s.to_string_lossy().to_string()) else {
-                continue;
-            };
-            self.tail_jsonl(&p, &stem, &run.route, Tail::Agy, out);
-            // A shim killed before writing shim_exit leaves its turn open.
-            let open = self
-                .turns
-                .get(&key)
-                .is_some_and(|(st, _)| st.turn.is_some());
-            if open && run.pid.is_some_and(|pid| !pid_alive(pid)) {
-                let pos = self.cursors.read.get(&key).copied().unwrap_or(0);
-                if !read_lines(&p, pos).is_ok_and(|l| l.is_empty()) {
+                let Some(Some(route)) = self.agy.get(&key).cloned() else {
+                    start = end;
                     continue;
+                };
+                let (st, touched) = self
+                    .turns
+                    .entry(key.clone())
+                    .or_insert_with(|| (TurnState::default(), now));
+                *touched = now;
+                let prompt = prompt.as_deref().filter(|_| user_input);
+                for env in sources::parse_agy(&row, &conv, &route, prompt, st) {
+                    out.push(Item {
+                        seat: route.seat.clone(),
+                        source: key.clone(),
+                        pos: start,
+                        env,
+                    });
                 }
-                let ts = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-                if let Some((st, _)) = self.turns.get_mut(&key) {
-                    if let Some(env) = sources::agy_orphaned(&stem, &run.route, st, &ts) {
+                start = end;
+            }
+            self.cursors.read.insert(key.clone(), start);
+            // A run killed mid-turn writes nothing more; close it once it is
+            // clearly dead (agy's own turn limit is shorter than this).
+            if let (Some((st, touched)), Some(Some(route))) =
+                (self.turns.get_mut(&key), self.agy.get(&key))
+            {
+                if st.turn.is_some() && now.duration_since(*touched) > AGY_TURN_IDLE {
+                    let ts =
+                        chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+                    if let Some(env) =
+                        sources::agy_abandon(&conv, route, st, &ts, "agy run went silent")
+                    {
                         out.push(Item {
-                            seat: run.route.seat.clone(),
+                            seat: route.seat.clone(),
                             source: key.clone(),
-                            pos,
+                            pos: start,
                             env,
                         });
                     }
@@ -1102,20 +1153,66 @@ pub fn retry_delay_with(
     }
 }
 
-#[derive(Clone, Copy)]
-enum Tail {
-    Claude,
-    Codex,
-    Agy,
+/// `<brain>/<conversation>/.system_generated/logs/transcript.jsonl` files.
+fn agy_transcripts(brain: &Path) -> Vec<PathBuf> {
+    let Ok(dir) = std::fs::read_dir(brain) else {
+        return Vec::new();
+    };
+    dir.flatten()
+        .map(|e| e.path().join(".system_generated/logs/transcript.jsonl"))
+        .filter(|p| p.is_file())
+        .collect()
 }
 
-/// Without procfs a run is never declared orphaned; its `shim_exit` closes it.
-fn pid_alive(pid: u32) -> bool {
-    if cfg!(target_os = "linux") {
-        Path::new(&format!("/proc/{pid}")).exists()
-    } else {
-        true
+/// Untruncated USER_INPUT text from `transcript_full.jsonl`: the row with
+/// `step` when `exact`, else the last one at or before `step`.
+fn agy_user_input(full: &Path, step: Option<u64>, exact: bool) -> Option<String> {
+    let f = std::fs::File::open(full).ok()?;
+    let mut found = None;
+    for line in BufReader::new(f).lines() {
+        let Ok(line) = line else { break };
+        if !line.contains("\"USER_INPUT\"") {
+            continue;
+        }
+        let Ok(row) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if row["type"] != "USER_INPUT" {
+            continue;
+        }
+        let at = row["step_index"].as_u64();
+        match (step, at) {
+            (Some(s), Some(a)) if exact && a == s => {
+                return row["content"].as_str().map(str::to_string)
+            }
+            (Some(s), Some(a)) if !exact && a <= s => {
+                found = row["content"].as_str().map(str::to_string)
+            }
+            (Some(s), Some(a)) if a > s => break,
+            _ => {}
+        }
     }
+    found
+}
+
+/// Goose seats whose sessions run on the gemini-cli provider (agy).
+fn gemini_cli_seats(db: &Path) -> Result<HashSet<String>> {
+    let uri = format!("file:{}?mode=ro", db.display());
+    let conn = rusqlite::Connection::open_with_flags(
+        uri,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+    )?;
+    let _ = conn.busy_timeout(Duration::from_millis(500));
+    let mut q = conn.prepare(
+        "SELECT DISTINCT t.value FROM sessions s JOIN session_tags t ON t.session_id = s.id
+         WHERE t.key = 'buzz.agent' AND s.provider_name = 'gemini-cli'",
+    )?;
+    let seats = q
+        .query_map([], |r| r.get::<_, String>(0))?
+        .flatten()
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+    Ok(seats)
 }
 
 fn goose_max_id(db: &Path) -> Result<u64> {
