@@ -27,6 +27,8 @@ pub enum Harness {
     Claude,
     Codex,
     Goose,
+    /// Native Antigravity ACP seats: turns live only in agy transcripts.
+    Antigravity,
 }
 
 impl Seat {
@@ -37,6 +39,7 @@ impl Seat {
             }
             "buzz.codex/codex" => Some(Harness::Codex),
             "buzz.goose/goose" => Some(Harness::Goose),
+            "kvncrw.antigravity-acp/antigravity-acp" => Some(Harness::Antigravity),
             _ => None,
         }
     }
