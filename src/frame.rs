@@ -72,6 +72,9 @@ fn secret_rules() -> &'static [SecretRule] {
             (r"\bdp\.(?:st|pt|sa|ct)\.[A-Za-z0-9._\-]{20,}", "[redacted]"),
             (r"\b0\.[0-9a-fA-F\-]{36}\.[A-Za-z0-9+/=]{20,}", "[redacted]"),
             (r"\b[A-Za-z0-9+/]{86}==", "[redacted]"),
+            // Google OAuth access and refresh tokens (Gemini / Antigravity CLI).
+            (r"\bya29\.[A-Za-z0-9_\-]{20,}", "[redacted]"),
+            (r"\b1//[A-Za-z0-9_\-]{20,}", "[redacted]"),
             (
                 r"eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}",
                 "[redacted]",

@@ -5,8 +5,10 @@
 use crate::dash::{self, build_http_client, Cache, Submitted, Summarizer, SummaryConfig};
 use crate::frame::{build_frame, enforce_budget, seal, Envelope};
 use crate::keys::KeyProvider;
-use crate::seats::{filter_seats, load_seats, Seat, SeatFilter};
-use crate::sources::{self, claude_routes, codex_routes, read_lines, Item, Route, TurnState};
+use crate::seats::{filter_seats, load_seats, Harness, Seat, SeatFilter};
+use crate::sources::{
+    self, claude_routes, codex_routes, read_lines, AgyRun, Item, Route, TurnState,
+};
 use anyhow::{anyhow, Context, Result};
 use buzz_ws_client::NostrWsConnection;
 use nostr::{Keys, PublicKey};
@@ -66,6 +68,7 @@ pub struct Paths {
     pub claude_projects: PathBuf,
     pub codex_sessions: PathBuf,
     pub goose_db: PathBuf,
+    pub agy_turns: PathBuf,
     pub cursors: PathBuf,
     pub summaries: PathBuf,
 }
@@ -89,6 +92,8 @@ impl Paths {
                 .unwrap_or_else(|| home.join(".local/share/buzz/codex-home/sessions")),
             goose_db: env_path("BUZZ_GOOSE_DB")
                 .unwrap_or_else(|| home.join(".local/share/goose/sessions/sessions.db")),
+            agy_turns: env_path("BUZZ_AGY_TURNS_DIR")
+                .unwrap_or_else(|| home.join(".local/state/agy-gemini-shim/turns")),
             cursors: state_root.join("cursors.json"),
             summaries: state_root.join("summaries.json"),
         }
@@ -236,6 +241,8 @@ pub struct Bridge {
     turns: HashMap<String, (TurnState, Instant)>,
     claude: HashMap<String, Route>,
     codex: HashMap<String, Route>,
+    agy: HashMap<String, Option<AgyRun>>,
+    agy_seats: HashSet<String>,
     routes_at: Option<Instant>,
     undurable: bool,
     save_warned_at: Option<Instant>,
@@ -340,6 +347,8 @@ impl Bridge {
             turns: HashMap::new(),
             claude: HashMap::new(),
             codex: HashMap::new(),
+            agy: HashMap::new(),
+            agy_seats: HashSet::new(),
             routes_at: None,
             undurable: false,
             save_warned_at: None,
@@ -527,6 +536,7 @@ impl Bridge {
         for p in sources::transcripts(&self.paths.claude_projects, 1)
             .into_iter()
             .chain(sources::transcripts(&self.paths.codex_sessions, 4))
+            .chain(sources::transcripts(&self.paths.agy_turns, 0))
         {
             let key = p.display().to_string();
             self.cursors
@@ -582,7 +592,7 @@ impl Bridge {
             let Some(route) = self.claude.get(&stem).cloned() else {
                 continue;
             };
-            self.tail_jsonl(&p, &stem, &route, true, &mut out);
+            self.tail_jsonl(&p, &stem, &route, Tail::Claude, &mut out);
         }
         for p in sources::transcripts(&self.paths.codex_sessions, 4) {
             let Some(stem) = p.file_stem().map(|s| s.to_string_lossy().to_string()) else {
@@ -595,8 +605,9 @@ impl Bridge {
             let Some(route) = self.codex.get(&thread).cloned() else {
                 continue;
             };
-            self.tail_jsonl(&p, &thread, &route, false, &mut out);
+            self.tail_jsonl(&p, &thread, &route, Tail::Codex, &mut out);
         }
+        self.tail_agy(&mut out);
         if let Err(e) = self.tail_goose(&mut out) {
             tracing::debug!("goose read: {e}");
         }
@@ -608,7 +619,7 @@ impl Bridge {
         path: &Path,
         session: &str,
         route: &Route,
-        claude: bool,
+        kind: Tail,
         out: &mut Vec<Item>,
     ) {
         let key = path.display().to_string();
@@ -628,10 +639,10 @@ impl Bridge {
         *touched = now;
         for (line, end) in lines {
             if let Ok(rec) = serde_json::from_str::<Value>(&line) {
-                let envs = if claude {
-                    sources::parse_claude(&rec, session, route, st)
-                } else {
-                    sources::parse_codex(&rec, session, route, st)
+                let envs = match kind {
+                    Tail::Claude => sources::parse_claude(&rec, session, route, st),
+                    Tail::Codex => sources::parse_codex(&rec, session, route, st),
+                    Tail::Agy => sources::parse_agy(&rec, session, route, st),
                 };
                 for env in envs {
                     out.push(Item {
@@ -713,6 +724,11 @@ impl Bridge {
             let Some((Some(seat), conv)) = tags.get(&sid).cloned() else {
                 continue;
             };
+            // The agy run files carry this seat's real turns; Goose only keeps
+            // the prompt and a "Done." stub for them.
+            if self.agy_seats.contains(&seat) {
+                continue;
+            }
             let (channel, thread_root) = conv
                 .as_deref()
                 .map(sources::split_conversation)
@@ -742,6 +758,68 @@ impl Bridge {
         }
         self.cursors.read.insert("goose".into(), last);
         Ok(())
+    }
+
+    /// Tails agy-gemini-shim run files for Goose seats whose turns run inside
+    /// the Antigravity CLI. A run file without a valid header for a loaded
+    /// Goose seat is ignored.
+    fn tail_agy(&mut self, out: &mut Vec<Item>) {
+        let files = sources::transcripts(&self.paths.agy_turns, 0);
+        let live: HashSet<String> = files.iter().map(|p| p.display().to_string()).collect();
+        self.agy.retain(|k, _| live.contains(k));
+        for p in files {
+            let key = p.display().to_string();
+            if !self.agy.contains_key(&key) {
+                let Ok(first) = read_lines(&p, 0).map(|l| l.into_iter().next()) else {
+                    continue;
+                };
+                // No complete header line yet: look again next poll.
+                let Some((line, _)) = first else {
+                    continue;
+                };
+                let run = serde_json::from_str::<Value>(&line)
+                    .ok()
+                    .and_then(|v| sources::agy_header(&v))
+                    .filter(|r| {
+                        self.lanes
+                            .get(&r.route.seat)
+                            .is_some_and(|l| l.seat.harness_kind() == Some(Harness::Goose))
+                    });
+                if let Some(r) = &run {
+                    self.agy_seats.insert(r.route.seat.clone());
+                }
+                self.agy.insert(key.clone(), run);
+            }
+            let Some(Some(run)) = self.agy.get(&key).cloned() else {
+                continue;
+            };
+            let Some(stem) = p.file_stem().map(|s| s.to_string_lossy().to_string()) else {
+                continue;
+            };
+            self.tail_jsonl(&p, &stem, &run.route, Tail::Agy, out);
+            // A shim killed before writing shim_exit leaves its turn open.
+            let open = self
+                .turns
+                .get(&key)
+                .is_some_and(|(st, _)| st.turn.is_some());
+            if open && run.pid.is_some_and(|pid| !pid_alive(pid)) {
+                let pos = self.cursors.read.get(&key).copied().unwrap_or(0);
+                if !read_lines(&p, pos).is_ok_and(|l| l.is_empty()) {
+                    continue;
+                }
+                let ts = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+                if let Some((st, _)) = self.turns.get_mut(&key) {
+                    if let Some(env) = sources::agy_orphaned(&stem, &run.route, st, &ts) {
+                        out.push(Item {
+                            seat: run.route.seat.clone(),
+                            source: key.clone(),
+                            pos,
+                            env,
+                        });
+                    }
+                }
+            }
+        }
     }
 
     pub fn enqueue(&mut self, items: Vec<Item>) {
@@ -1021,6 +1099,22 @@ pub fn retry_delay_with(
         Duration::ZERO
     } else {
         backoff
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Tail {
+    Claude,
+    Codex,
+    Agy,
+}
+
+/// Without procfs a run is never declared orphaned; its `shim_exit` closes it.
+fn pid_alive(pid: u32) -> bool {
+    if cfg!(target_os = "linux") {
+        Path::new(&format!("/proc/{pid}")).exists()
+    } else {
+        true
     }
 }
 

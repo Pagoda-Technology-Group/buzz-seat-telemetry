@@ -166,6 +166,7 @@ fn test_paths(root: &Path) -> Paths {
         claude_projects: root.join("claude-projects"),
         codex_sessions: root.join("codex-sessions"),
         goose_db: root.join("goose/sessions.db"),
+        agy_turns: root.join("agy/turns"),
         cursors: root.join("telemetry-state/cursors.json"),
         summaries: root.join("telemetry-state/summaries.json"),
     }
@@ -845,4 +846,117 @@ fn e2e_cli_binary_help_and_dry_run_do_not_panic() {
         "dry-run failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+#[test]
+fn e2e_agy_run_file_replaces_the_goose_done_stub_and_ignores_other_seats() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = test_paths(dir.path());
+    std::fs::create_dir_all(paths.goose_db.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(&paths.agy_turns).unwrap();
+    let owner = Keys::generate();
+    let (neon, other) = (Keys::generate(), Keys::generate());
+    let seats = vec![
+        make_seat(
+            "Neon",
+            "buzz.goose/goose",
+            &neon,
+            &owner,
+            "ws://127.0.0.1:9",
+        ),
+        make_seat(
+            "Gamma",
+            "buzz.goose/goose",
+            &other,
+            &owner,
+            "ws://127.0.0.1:9",
+        ),
+    ];
+    let mut keys = HashMap::new();
+    keys.insert(neon.public_key().to_hex(), neon.clone());
+    keys.insert(other.public_key().to_hex(), other.clone());
+    let db = rusqlite::Connection::open(&paths.goose_db).unwrap();
+    db.execute_batch(
+        "CREATE TABLE session_tags (session_id TEXT, key TEXT, value TEXT);
+         CREATE TABLE messages (id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, content_json TEXT, created_timestamp INTEGER);",
+    )
+    .unwrap();
+    let mut bridge =
+        Bridge::from_parts_with_config(paths.clone(), seats, keys, fast_config()).unwrap();
+    bridge.prime().unwrap();
+
+    let now = chrono::Utc::now();
+    let ts = |s: i64| {
+        (now + chrono::Duration::seconds(s)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    };
+    let ch = "11111111-1111-4111-8111-111111111111";
+    let header = |seat: &str| {
+        json!({"ts": ts(0), "event": "shim_header", "v": 1, "run": "x", "pid": std::process::id(),
+            "seat": seat, "channel": ch, "thread_root": "c".repeat(64), "context": "Scope: thread", "sections": ["context", "mention"]})
+    };
+    let neon_hex = neon.public_key().to_hex();
+    let lines = [
+        header(&neon_hex),
+        json!({"ts": ts(2), "event": "agy", "agy": {"event": "step_update", "step_update": {"step_index": 2, "state": "ACTIVE", "step_type": "tool", "tool_name": "run_command", "tool_info": {"name": "run_command", "parameters": {"CommandLine": "ls"}}}}}),
+    ];
+    let run = paths.agy_turns.join("run-neon.jsonl");
+    let body: String = lines.iter().map(|l| format!("{l}\n")).collect();
+    std::fs::write(&run, body).unwrap();
+    // A header for an unknown seat is never attributed to anyone.
+    std::fs::write(
+        paths.agy_turns.join("run-stranger.jsonl"),
+        format!("{}\n", header(&"f".repeat(64))),
+    )
+    .unwrap();
+
+    // Goose stores Neon's prompt row and the "Done." stub; Gamma is a normal Goose seat.
+    for (sid, seat) in [
+        ("gs-neon", &neon_hex),
+        ("gs-gamma", &other.public_key().to_hex()),
+    ] {
+        db.execute(
+            "INSERT INTO session_tags VALUES (?1, 'buzz.agent', ?2)",
+            rusqlite::params![sid, seat],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO messages (session_id, role, content_json, created_timestamp) VALUES (?1, 'user', ?2, ?3)",
+            rusqlite::params![sid, json!([{"type": "text", "text": "hi"}]).to_string(), now.timestamp()],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO messages (session_id, role, content_json, created_timestamp) VALUES (?1, 'assistant', ?2, ?3)",
+            rusqlite::params![sid, json!([{"type": "text", "text": "Done."}]).to_string(), now.timestamp()],
+        )
+        .unwrap();
+    }
+
+    let items = bridge.poll();
+    let neon_items: Vec<_> = items.iter().filter(|i| i.seat == neon_hex).collect();
+    let kinds: Vec<&str> = neon_items.iter().map(|i| i.env.kind.as_str()).collect();
+    // A live turn with its tool call, and no Goose stub turn for Neon.
+    assert_eq!(kinds, ["turn_started", "acp_read"], "{kinds:?}");
+    assert!(neon_items
+        .iter()
+        .all(|i| i.env.turn_id.as_deref() == Some("run-neon")));
+    let gamma: Vec<&str> = items
+        .iter()
+        .filter(|i| i.seat == other.public_key().to_hex())
+        .map(|i| i.env.kind.as_str())
+        .collect();
+    assert_eq!(gamma, ["turn_started", "turn_completed"]);
+    assert_eq!(items.len(), 4, "the stranger's run must not be attributed");
+
+    // The run ends; the next poll closes the same turn with the real work time.
+    let mut f = std::fs::OpenOptions::new().append(true).open(&run).unwrap();
+    use std::io::Write;
+    writeln!(f, "{}", json!({"ts": ts(2), "event": "agy", "agy": {"event": "step_update", "step_update": {"step_index": 2, "state": "DONE", "step_type": "tool", "tool_name": "run_command", "tool_info": {"output": "a b"}}}})).unwrap();
+    writeln!(f, "{}", json!({"ts": ts(9), "event": "agy", "agy": {"event": "result", "result": {"status": "SUCCESS", "response": "Listed it."}}})).unwrap();
+    let items = bridge.poll();
+    let kinds: Vec<&str> = items.iter().map(|i| i.env.kind.as_str()).collect();
+    assert_eq!(kinds, ["acp_read", "turn_completed"]);
+    let dash = &items[1].env.payload["dash"];
+    assert_eq!(dash["tools"], 1);
+    assert_eq!(dash["workMs"], 9_000);
+    assert_eq!(items[1].env.turn_id.as_deref(), Some("run-neon"));
 }
