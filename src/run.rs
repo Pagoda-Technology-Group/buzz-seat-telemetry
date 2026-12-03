@@ -653,6 +653,10 @@ impl Bridge {
     }
 
     pub fn poll(&mut self) -> Vec<Item> {
+        self.poll_at(Instant::now())
+    }
+
+    fn poll_at(&mut self, now: Instant) -> Vec<Item> {
         self.refresh_routes();
         let mut out = Vec::new();
         for p in sources::transcripts(&self.paths.claude_projects, 1) {
@@ -678,7 +682,7 @@ impl Bridge {
             self.tail_jsonl(&p, &thread, &route, false, &mut out);
         }
         if !self.agy_seats.is_empty() {
-            self.tail_agy(&mut out);
+            self.tail_agy_at(&mut out, now);
         }
         if let Err(e) = self.tail_goose(&mut out) {
             tracing::debug!("goose read: {e}");
@@ -871,11 +875,10 @@ impl Bridge {
     }
 
     /// Tails Antigravity CLI transcripts for gemini-cli Goose seats.
-    fn tail_agy(&mut self, out: &mut Vec<Item>) {
+    fn tail_agy_at(&mut self, out: &mut Vec<Item>, now: Instant) {
         let files = agy_transcripts(&self.paths.agy_brain);
         let live: HashSet<String> = files.iter().map(|p| p.display().to_string()).collect();
         self.agy.retain(|k, _| live.contains(k));
-        let now = Instant::now();
         for p in files {
             let key = p.display().to_string();
             let Some(conv) = p
@@ -1401,6 +1404,8 @@ fn goose_max_id(db: &Path) -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
+    use std::time::SystemTime;
 
     fn agy_fixture() -> Vec<Value> {
         let mut rows: Vec<Value> = include_str!("../tests/fixtures/agy-7d3e4828-tail.jsonl")
@@ -1411,60 +1416,135 @@ mod tests {
         rows
     }
 
-    fn agy_route() -> Route {
-        Route {
-            seat: "s".into(),
-            channel: None,
-            thread_root: None,
-        }
+    fn agy_poll_bridge() -> (tempfile::TempDir, Bridge, PathBuf, rusqlite::Connection) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let paths = Paths {
+            identities: root.join("identities.json"),
+            state_dir: root.join("state"),
+            claude_projects: root.join("claude"),
+            codex_sessions: root.join("codex"),
+            goose_db: root.join("goose.db"),
+            agy_brain: root.join("agy/brain"),
+            cursors: root.join("cursors.json"),
+            summaries: root.join("summaries.json"),
+        };
+        let owner = Keys::generate();
+        let seat_key = Keys::generate();
+        let seat = Seat {
+            pubkey: seat_key.public_key().to_hex(),
+            relay: "ws://127.0.0.1:9".into(),
+            owner: owner.public_key().to_hex(),
+            auth: String::new(),
+            harness: "kvncrw.antigravity-acp/antigravity-acp".into(),
+            name: "Neon".into(),
+        };
+        let seat_id = seat.pubkey.clone();
+        let mut keys = HashMap::new();
+        keys.insert(seat_id.clone(), seat_key);
+        let bridge = Bridge::from_parts(paths.clone(), vec![seat], keys).unwrap();
+        let logs = paths
+            .agy_brain
+            .join("7d3e4828")
+            .join(".system_generated/logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let transcript = logs.join("transcript.jsonl");
+        let summaries_path = paths
+            .agy_brain
+            .parent()
+            .unwrap()
+            .join("conversation_summaries.db");
+        let db = rusqlite::Connection::open(summaries_path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, status TEXT, killed NUMERIC);
+             INSERT INTO conversation_summaries VALUES ('7d3e4828', 'CASCADE_RUN_STATUS_IDLE', 0);",
+        )
+        .unwrap();
+
+        let mut rows = agy_fixture();
+        rows[0]["content"] = Value::String(format!(
+            "<context>\nScope: thread\nChannel: c (#11111111-1111-4111-8111-111111111111)\nThread root: {}\nAgent: {}\n</context>",
+            "c".repeat(64), seat_id
+        ));
+        let body = rows[..14]
+            .iter()
+            .map(|row| format!("{row}\n"))
+            .collect::<String>();
+        std::fs::write(&transcript, &body).unwrap();
+        std::fs::write(logs.join("transcript_full.jsonl"), body).unwrap();
+        (dir, bridge, transcript, db)
     }
 
     #[test]
     fn ended_status_waits_past_grace_for_retry_after_error() {
-        let rows = agy_fixture();
-        let route = agy_route();
-        let mut st = TurnState::default();
-        for row in &rows[..14] {
-            sources::parse_agy(row, "7d3e4828", &route, Some("prompt"), &mut st);
-        }
-        assert!(st.agy_last_error);
-        assert_eq!(
-            agy_end_action(&st, Duration::from_secs(6), Duration::from_secs(6)),
-            AgyEndAction::Wait
+        let (_dir, mut bridge, transcript, _db) = agy_poll_bridge();
+        let started = Instant::now();
+        assert!(!bridge.poll_at(started).is_empty());
+        assert!(bridge
+            .poll_at(started + Duration::from_millis(1))
+            .is_empty());
+        std::fs::File::options()
+            .write(true)
+            .open(&transcript)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(6))
+            .unwrap();
+        let _after_grace = bridge.poll_at(started + Duration::from_secs(6));
+        assert!(
+            bridge.turns.values().any(|(st, _)| st.turn.is_some()),
+            "poll closed the ERROR_MESSAGE tail after five seconds"
         );
 
-        let envs = sources::parse_agy(&rows[14], "7d3e4828", &route, None, &mut st);
-        let end = envs.last().expect("late retry closes the original turn");
-        assert_eq!(end.kind, "turn_completed");
-        assert_eq!(end.payload["dash"]["result"], "ok");
-        assert_eq!(end.payload["dash"]["retries"], 1);
-        assert_eq!(end.payload["dash"]["tokIn"], 322_522);
-        assert_eq!(end.payload["dash"]["tokCacheRead"], 258_425);
+        let retry = agy_fixture().pop().unwrap();
+        writeln!(
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&transcript)
+                .unwrap(),
+            "{retry}"
+        )
+        .unwrap();
+        let items = bridge.poll_at(started + Duration::from_secs(7));
+        let end = items
+            .iter()
+            .find(|item| item.env.kind == "turn_completed")
+            .expect("poll must close the original turn after the late retry");
+        assert_eq!(end.env.payload["dash"]["result"], "ok");
+        assert_eq!(end.env.payload["dash"]["retries"], 1);
+        assert_eq!(end.env.payload["dash"]["tokIn"], 322_522);
+        assert_eq!(end.env.payload["dash"]["tokCacheRead"], 258_425);
     }
 
     #[test]
     fn trailing_agy_error_fails_only_at_silence_backstop() {
-        let rows = agy_fixture();
-        let route = agy_route();
-        let mut st = TurnState::default();
-        for row in &rows[..14] {
-            sources::parse_agy(row, "7d3e4828", &route, Some("prompt"), &mut st);
-        }
-        assert_eq!(
-            agy_end_action(
-                &st,
-                Duration::from_secs(60),
-                AGY_TURN_IDLE - Duration::from_secs(1)
-            ),
-            AgyEndAction::Wait
+        let (_dir, mut bridge, transcript, _db) = agy_poll_bridge();
+        let started = Instant::now();
+        assert!(!bridge.poll_at(started).is_empty());
+        assert!(bridge
+            .poll_at(started + Duration::from_millis(1))
+            .is_empty());
+        std::fs::File::options()
+            .write(true)
+            .open(&transcript)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(6))
+            .unwrap();
+        let _after_grace = bridge.poll_at(started + Duration::from_secs(6));
+        assert!(bridge.poll_at(started + Duration::from_secs(12)).is_empty());
+        assert!(
+            bridge.turns.values().any(|(st, _)| st.turn.is_some()),
+            "poll closed the ERROR_MESSAGE tail before the idle backstop"
         );
+
+        let items = bridge.poll_at(started + AGY_TURN_IDLE + Duration::from_secs(1));
+        let error = items
+            .iter()
+            .find(|item| item.env.kind == "turn_error")
+            .expect("poll must fail an unretried error only at the idle backstop");
+        assert_eq!(error.env.payload["dash"]["result"], "fail");
         assert_eq!(
-            agy_end_action(
-                &st,
-                Duration::from_secs(60),
-                AGY_TURN_IDLE + Duration::from_secs(1)
-            ),
-            AgyEndAction::Abandon
+            error.env.payload["error"],
+            "agy run ended without a final response"
         );
     }
 
