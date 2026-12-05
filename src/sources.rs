@@ -111,6 +111,7 @@ fn begin(st: &mut TurnState, turn: &str, ts: &str) {
     st.agy_pending.clear();
     st.agy_last_planner = false;
     st.agy_last_error = false;
+    st.agy_last_tool_result = false;
     st.facts = TurnFacts {
         started_ms: ms(ts),
         ..TurnFacts::default()
@@ -322,6 +323,8 @@ pub struct TurnState {
     pub agy_last_planner: bool,
     /// A trailing model error must remain a failed run.
     pub agy_last_error: bool,
+    /// A resolved tool batch is still mid-turn while agy prepares its next planner row.
+    pub agy_last_tool_result: bool,
     /// Timestamp of the last agy row of the open turn: a dead run's end.
     pub agy_last: Option<String>,
     /// Goose `send`/`reply_in_subthread` tool call IDs marked `final: true`.
@@ -1116,6 +1119,7 @@ pub fn parse_agy(
     st.agy_last = Some(ts.clone());
     st.agy_last_planner = kind == "PLANNER_RESPONSE";
     st.agy_last_error = kind == "ERROR_MESSAGE";
+    st.agy_last_tool_result = false;
     match kind {
         "PLANNER_RESPONSE" => {
             if let Some(m) = row["model"].as_str() {
@@ -1170,6 +1174,7 @@ pub fn parse_agy(
             let Some((id, name)) = st.agy_pending.pop_front() else {
                 return out;
             };
+            st.agy_last_tool_result = true;
             let ok = matches!(status, "DONE" | "RUNNING");
             if !ok {
                 st.facts.last_tool_failed = true;
