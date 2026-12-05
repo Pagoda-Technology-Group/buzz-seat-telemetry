@@ -250,6 +250,13 @@ fn agy_end_action(st: &TurnState, ended_for: Duration, silent_for: Duration) -> 
     if st.agy_last_planner && st.agy_pending.is_empty() {
         return AgyEndAction::Finish;
     }
+    if !st.agy_pending.is_empty() || st.agy_last_tool_result {
+        return if silent_for > AGY_TURN_IDLE {
+            AgyEndAction::Abandon
+        } else {
+            AgyEndAction::Wait
+        };
+    }
     if ended_for >= AGY_END_GRACE {
         AgyEndAction::Abandon
     } else {
@@ -1475,6 +1482,79 @@ mod tests {
         (dir, bridge, transcript, db)
     }
 
+    fn agy_real_rows(path: &str) -> Vec<Value> {
+        path.lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    fn agy_real_poll_bridge(
+        conv: &str,
+        mut rows: Vec<Value>,
+    ) -> (tempfile::TempDir, Bridge, PathBuf, Vec<Value>) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let paths = Paths {
+            identities: root.join("identities.json"),
+            state_dir: root.join("state"),
+            claude_projects: root.join("claude"),
+            codex_sessions: root.join("codex"),
+            goose_db: root.join("goose.db"),
+            agy_brain: root.join("agy/brain"),
+            cursors: root.join("cursors.json"),
+            summaries: root.join("summaries.json"),
+        };
+        let owner = Keys::generate();
+        let seat_key = Keys::generate();
+        let seat = Seat {
+            pubkey: seat_key.public_key().to_hex(),
+            relay: "ws://127.0.0.1:9".into(),
+            owner: owner.public_key().to_hex(),
+            auth: String::new(),
+            harness: "kvncrw.antigravity-acp/antigravity-acp".into(),
+            name: "Neon".into(),
+        };
+        let seat_id = seat.pubkey.clone();
+        let mut keys = HashMap::new();
+        keys.insert(seat_id.clone(), seat_key);
+        let bridge = Bridge::from_parts(paths.clone(), vec![seat], keys).unwrap();
+        let logs = paths.agy_brain.join(conv).join(".system_generated/logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let transcript = logs.join("transcript.jsonl");
+        std::fs::write(&transcript, "").unwrap();
+        let summaries_path = paths
+            .agy_brain
+            .parent()
+            .unwrap()
+            .join("conversation_summaries.db");
+        let db = rusqlite::Connection::open(summaries_path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, status TEXT, killed NUMERIC);",
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO conversation_summaries VALUES (?1, 'CASCADE_RUN_STATUS_IDLE', 0)",
+            [conv],
+        )
+        .unwrap();
+        rows[0]["content"] = Value::String(format!(
+            "<context>\nScope: thread\nChannel: c (#11111111-1111-4111-8111-111111111111)\nThread root: {}\nAgent: {}\n</context>",
+            "c".repeat(64), seat_id
+        ));
+        std::fs::write(logs.join("transcript_full.jsonl"), format!("{}\n", rows[0])).unwrap();
+        (dir, bridge, transcript, rows)
+    }
+
+    fn append_agy_rows(transcript: &Path, rows: &[Value]) {
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(transcript)
+            .unwrap();
+        for row in rows {
+            writeln!(file, "{row}").unwrap();
+        }
+    }
+
     #[test]
     fn ended_status_waits_past_grace_for_retry_after_error() {
         let (_dir, mut bridge, transcript, _db) = agy_poll_bridge();
@@ -1546,6 +1626,73 @@ mod tests {
             error.env.payload["error"],
             "agy run ended without a final response"
         );
+    }
+
+    fn assert_real_agy_pending_gap_stays_single(
+        conv: &str,
+        rows: Vec<Value>,
+        pending_step: u64,
+        expected_gap_secs: u64,
+        expected_tools: u64,
+    ) {
+        let (_dir, mut bridge, transcript, rows) = agy_real_poll_bridge(conv, rows);
+        let pending = rows
+            .iter()
+            .position(|row| row["step_index"].as_u64() == Some(pending_step))
+            .unwrap();
+        append_agy_rows(&transcript, &rows[..=pending]);
+        let started = Instant::now();
+        let mut items = bridge.poll_at(started);
+        let origin =
+            chrono::DateTime::parse_from_rfc3339(rows[pending]["created_at"].as_str().unwrap())
+                .unwrap();
+        let mut next_poll = 2_u64;
+
+        for row in &rows[pending + 1..] {
+            let at = chrono::DateTime::parse_from_rfc3339(row["created_at"].as_str().unwrap())
+                .unwrap()
+                .signed_duration_since(origin)
+                .num_seconds()
+                .max(0) as u64;
+            while next_poll < at {
+                items.extend(bridge.poll_at(started + Duration::from_secs(next_poll)));
+                assert!(
+                    bridge.turns.values().any(|(st, _)| st.turn.is_some()),
+                    "poll split the real {conv} turn with tool step {pending_step} still pending at +{next_poll}s"
+                );
+                next_poll += 2;
+            }
+            append_agy_rows(&transcript, std::slice::from_ref(row));
+            items.extend(bridge.poll_at(started + Duration::from_secs(at)));
+            next_poll = next_poll.max(at + 2);
+        }
+
+        assert!(next_poll > expected_gap_secs);
+        let completed: Vec<_> = items
+            .iter()
+            .filter(|item| item.env.kind == "turn_completed")
+            .collect();
+        assert_eq!(completed.len(), 1, "real {conv} must close as one row");
+        let dash = &completed[0].env.payload["dash"];
+        assert_eq!(dash["result"], "ok");
+        assert_eq!(dash["tools"], expected_tools);
+    }
+
+    #[test]
+    fn real_396fa04a_turn_stays_single_across_28_second_pending_tool() {
+        assert_real_agy_pending_gap_stays_single(
+            "396fa04a-b2b-46a1-a5c5",
+            agy_real_rows(include_str!("../tests/fixtures/agy-396fa04a-turn.jsonl")),
+            64,
+            28,
+            51,
+        );
+    }
+
+    #[test]
+    fn real_470b2b84_turn_stays_single_across_42_second_pending_tool() {
+        let rows = agy_real_rows(include_str!("../tests/fixtures/agy-470b2b84-turn.jsonl"));
+        assert_real_agy_pending_gap_stays_single("470b2b84-6522-4683-84b8", rows, 13, 42, 17);
     }
 
     #[test]
