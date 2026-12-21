@@ -268,7 +268,7 @@ async fn e2e_multi_harness_scrub_encrypt_relay_summarize_and_permissions() {
     // Codex session file
     let codex_thread = "22222222-2222-4222-8222-222222222222";
     let codex_state_name = format!(
-        "buzz.codex.sessions.v20%3Ar%3Ao%3A{}",
+        "buzz.codex.sessions.v22%3Ar%3Ao%3A{}",
         codex_keys.public_key().to_hex()
     );
     std::fs::write(
