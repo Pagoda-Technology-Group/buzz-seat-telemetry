@@ -221,21 +221,31 @@ pub fn claude_routes(state_dir: &Path) -> HashMap<String, Route> {
     out
 }
 
-/// Codex sessions (`threadId -> Route`) from `buzz.codex.sessions.v20:<relay>:<owner>:<seat>`.
+/// Codex sessions (`threadId -> Route`) from `buzz.codex.sessions.v{20,21,22}:<relay>:<owner>:<seat>`.
 pub fn codex_routes(state_dir: &Path) -> HashMap<String, Route> {
     let mut out = HashMap::new();
     let Ok(dir) = std::fs::read_dir(state_dir) else {
         return out;
     };
-    for entry in dir.flatten() {
-        let name = percent_decode(&entry.file_name().to_string_lossy());
-        let Some(rest) = name.strip_prefix("buzz.codex.sessions.v20:") else {
-            continue;
-        };
+    // Upgrades leave older maps behind. Read the newest format last so its
+    // route wins even when directory iteration returns older files later.
+    let mut files: Vec<_> = dir
+        .flatten()
+        .filter_map(|entry| {
+            let name = percent_decode(&entry.file_name().to_string_lossy());
+            let (version, rest) = name.strip_prefix("buzz.codex.sessions.")?.split_once(':')?;
+            match version {
+                "v20" | "v21" | "v22" => Some((version.to_owned(), rest.to_owned(), entry.path())),
+                _ => None,
+            }
+        })
+        .collect();
+    files.sort_unstable();
+    for (_, rest, path) in files {
         let Some(seat) = rest.rsplit(':').next().filter(|s| is_hex64(s)) else {
             continue;
         };
-        let Ok(text) = std::fs::read_to_string(entry.path()) else {
+        let Ok(text) = std::fs::read_to_string(path) else {
             continue;
         };
         let Ok(v) = serde_json::from_str::<Value>(&text) else {
@@ -1233,6 +1243,28 @@ pub fn transcripts(root: &Path, depth: usize) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_session_versions_prefer_current_and_ignore_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        let seat = "a".repeat(64);
+        for version in [22, 21, 20, 23] {
+            let channel = format!("11111111-1111-4111-8111-1111111111{version}");
+            let key = format!(r#"["{channel}"]"#);
+            let shared = format!(r#"["{channel}","{}"]"#, "b".repeat(64));
+            std::fs::write(
+                dir.path().join(format!("buzz.codex.sessions.v{version}%3Ar%3Ao%3A{seat}")),
+                serde_json::json!({key: {"threadId":version.to_string()},shared:{"threadId":"same"}}).to_string()
+            ).unwrap();
+        }
+        let routes = codex_routes(dir.path());
+        assert_eq!(routes.len(), 4);
+        for version in ["20", "21", "22"] {
+            assert_eq!(routes[version].seat, seat);
+        }
+        assert_eq!(routes["same"].channel, routes["22"].channel);
+        assert!(!routes.contains_key("23"));
+    }
 
     fn route() -> Route {
         Route {
